@@ -298,7 +298,7 @@ def _technical_issues(sel):
     return out
 
 
-def _next_action(status, focus, entry, issues, a, confirm, p, extra=None):
+def _next_action(status, focus, entry, issues, a, confirm, p, extra=None, offered=4):
     """The next action in plain language, WITHOUT the disclaimer (that is its own field)."""
     name = E.TITLES[focus.strategy] if focus is not None else None
     tail = ""
@@ -321,8 +321,9 @@ def _next_action(status, focus, entry, issues, a, confirm, p, extra=None):
                     "After that the system validates strikes, premiums and risk before entering." % (name, _slots(p.entry_confirmations), confirm["have"])) + tail
         return "%s has every required condition but the confidence is below the minimum of %d; waiting for it to improve." % (name, p.min_confidence) + tail
     if status == NO_VALID:
-        return ("Market conditions are unsuitable for all four strategies right now (%s). "
-                "They are re-read at every 5-minute slot; nothing is forced." % (a.summary if a is not None else "not readable yet")) + tail
+        which = {2: "both strategies", 3: "all three strategies"}.get(offered, "all four strategies")
+        return ("Market conditions are unsuitable for %s right now (%s). They are re-read at every 5-minute slot; "
+                "nothing is forced." % (which, a.summary if a is not None else "not readable yet")) + tail
     if focus is None:
         return "Waiting for enough candles to read the market." + tail
     wait = [c for c in focus.conditions if c.required and not c.passed and c.name not in ("option chain usable", "trading permitted now")]
@@ -358,7 +359,7 @@ def build(sel, p, cfg, confirm=None):
         status = WAITING_CONFIRMATION
     else:
         status = WAITING_SIGNAL
-    main_action = _next_action(status, focus, entry, issues, a, confirm, p)
+    main_action = _next_action(status, focus, entry, issues, a, confirm, p, offered=len(evals))
     rows = _checklist(focus, confirm, p, cfg, issues)
     counts = {k: sum(1 for r in rows if r["required"] and r["status"] == k) for k in (PASSED, FAILED, PENDING, ERROR)}
     return {

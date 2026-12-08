@@ -34,16 +34,23 @@ if PROJECT not in sys.path:
     sys.path.insert(0, PROJECT)
 
 from nifty_core import config as config_mod                                    # noqa: E402
+from nifty_core.chain import analysis as chain_analysis                        # noqa: E402
+from nifty_core.context import market as market_context                        # noqa: E402
 from nifty_core import pipeline                                                # noqa: E402
 from nifty_core.data.fixture_provider import load_scenario_file, parse_scenario   # noqa: E402
 from nifty_core.errors import JournalError, NiftyError                                       # noqa: E402
 from nifty_core.journal import journal as journal_mod                          # noqa: E402
+from nifty_core.market import events as events_mod                         # noqa: E402
 from nifty_core.live_session import LiveSession                                # noqa: E402
 from nifty_live import candle_guard                                            # noqa: E402
-from nifty_live import candle_guard                                            # noqa: E402
+from nifty_live import context_recorder                                        # noqa: E402
+from nifty_live import freshness                                               # noqa: E402
+from nifty_live import premarket                                               # noqa: E402
 from nifty_live import recorder                                                # noqa: E402
 from nifty_live import upstox_reader as ur                                     # noqa: E402
 from tools import csv_to_scenario                                              # noqa: E402
+from tools import history as history_tool                                      # noqa: E402
+from tools import report as report_tool                                        # noqa: E402
 
 TRADER_DIR = os.path.join(PROJECT, "trader")
 LIVE_DIR = os.path.join(TRADER_DIR, "live")
@@ -52,10 +59,12 @@ ANSWERS_PATH = os.path.join(LIVE_DIR, "answers.jsonl")
 JOURNAL_DIR = os.path.join(TRADER_DIR, "journal")
 FIXTURE_DIR = os.path.join(PROJECT, "tests", "fixtures", "scenarios")
 DEFAULT_CONFIG = os.path.join(PROJECT, "config", "config.example.json")
+DEFAULT_ADVICE_CONFIG = os.path.join(PROJECT, "my_advice_config.json")    # your REAL limits, for the advice card
 DEFAULT_POLL_SECONDS = 5             # one snapshot every 5 s; decisions are still once per 5-minute slot
 SPOT_LOG_POINTS = 120                # about 10 minutes of snapshots at the default poll
 KEEP_CHAINS = 3                      # the pipeline reads only the newest snapshot; a few are kept for safety
 LIVE_MIN_POLL_SECONDS = 5            # fastest live poll; the quote-staleness limit is 60 s, so 5-10 s is comfortable
+CALENDAR_WARNING_DAYS = 45           # how far ahead the exchange calendar is checked for a missing year
 HEX16 = re.compile(r"^[0-9a-f]{16}$")
 ENTRY_MODE_TEXT = {
     "auto": ("ENTRY MODE: AUTOMATIC. A setup that passes every rule and fits the risk limits is entered as a PAPER trade "
@@ -148,13 +157,21 @@ def _whole(value):
     return None if value is None else int(value)
 
 
-def chain_doc(stamp, spot, rows):
-    """One snapshot as the scenario format wants it (the same text-to-field rules as tools/csv_to_scenario.py)."""
-    return {"snapshot_time": stamp, "spot": _text(spot), "quotes": [{
+def _quote_doc(stamp, r):
+    quote = {
         "expiry": _text(r["expiry"]), "strike": _whole(str(r["strike"])), "type": _text(r["type"]),
         "bid": _text(r["bid"]), "ask": _text(r["ask"]), "ltp": _text(r["ltp"]), "bid_qty": _whole(r["bid_qty"]),
         "ask_qty": _whole(r["ask_qty"]), "volume": _whole(r["volume"]), "open_interest": _whole(r["open_interest"]),
-        "timestamp": stamp} for r in rows]}
+        "timestamp": r.get("timestamp") or stamp}
+    for field, value in (("iv", _text(r.get("iv"))), ("previous_oi", _whole(r.get("prev_oi")))):
+        if value is not None:
+            quote[field] = value
+    return quote
+
+
+def chain_doc(stamp, spot, rows):
+    """One snapshot as the scenario format wants it (the same text-to-field rules as tools/csv_to_scenario.py)."""
+    return {"snapshot_time": stamp, "spot": _text(spot), "quotes": [_quote_doc(stamp, r) for r in rows]}
 
 
 def read_candles(out_dir):
@@ -166,13 +183,88 @@ def read_candles(out_dir):
                  "close": _text(r["close"]), "volume": _whole(r.get("volume"))} for r in csv.DictReader(fh)]
 
 
-def build_live_scenario(out_dir, day, ctx, recent):
+def usable_context(section, day):
+    """(section, None), or (None, why) when the vendor's context cannot be validated. A bad context value must not stop
+    the session: positions still have to be managed."""
+    try:
+        market_context.parse(section, day)
+    except NiftyError as e:
+        return None, "the market context is not used: %s" % e
+    return section, None
+
+
+def usable_baseline(doc, day, ctx):
+    """True when this snapshot can serve as the day's comparison point: at or after 09:20 and valid on its own. A bad
+    one must never be kept, because it would then spoil every later poll."""
+    try:
+        if dt.datetime.fromisoformat(doc["snapshot_time"]).time() < chain_analysis.BASELINE_FROM:
+            return False
+        parse_scenario({"schema_version": 1, "scenario": "baseline", "underlying": "NIFTY", "date": day.isoformat(),
+                        "interval_minutes": 5, "data_label": "RECORDED_REAL", "candles": [], "chains": [doc],
+                        "events": []}, ctx.specs, ctx.calendar, ctx.data_mode)
+    except (NiftyError, ValueError):
+        return False
+    return True
+
+
+def baseline_from_recording(out_dir, day, ctx):
+    """After a restart: the first usable snapshot of today already in chain.csv, or None. Reads only up to it."""
+    path = os.path.join(out_dir, "chain.csv")
+    if not os.path.exists(path):
+        return None
+    prefix, group = day.isoformat(), []
+    with open(path, "r", encoding="utf-8", newline="") as fh:
+        for row in csv.DictReader(fh):
+            stamp = row.get("snapshot_time") or ""
+            if group and stamp != group[0]["snapshot_time"]:
+                doc = _recorded_doc(group)
+                if doc is not None and usable_baseline(doc, day, ctx):
+                    return doc
+                group = []
+            if stamp.startswith(prefix):
+                group.append(row)
+    doc = _recorded_doc(group) if group else None
+    return doc if doc is not None and usable_baseline(doc, day, ctx) else None
+
+
+def _recorded_doc(rows):
+    try:
+        return chain_doc(rows[0]["snapshot_time"], rows[0]["spot"], rows)
+    except (KeyError, ValueError):                       # a half-written or damaged row
+        return None
+
+
+def build_live_scenario(out_dir, day, ctx, recent, events=(), context=None, baseline=None):
     """Validated scenario from today's candles file and the newest snapshots kept IN MEMORY by the loop (`recent`).
     Nothing grows with the day, so polling every few seconds stays cheap; chain.csv still holds everything for a replay."""
+    chains = list(recent)[-KEEP_CHAINS:]
+    if baseline is not None and chains and baseline["snapshot_time"] < chains[0]["snapshot_time"]:
+        chains.insert(0, baseline)                       # only for the chain analysis: decisions read the newest one
     doc = {"schema_version": 1, "scenario": "nifty_live_%s" % day, "description": "live session, newest snapshots",
            "underlying": "NIFTY", "date": day.isoformat(), "interval_minutes": 5, "data_label": "RECORDED_REAL",
-           "candles": read_candles(out_dir), "chains": list(recent)[-KEEP_CHAINS:], "events": [], "metadata": {}}
+           "candles": read_candles(out_dir), "chains": chains, "events": list(events), "metadata": {}}
+    if context is not None:
+        doc["context"] = context
     return parse_scenario(doc, ctx.specs, ctx.calendar, ctx.data_mode)
+
+
+def calendar_warnings(calendar, day):
+    """Say early that a calendar year is missing, instead of failing on the first day that needs it."""
+    ahead = day + dt.timedelta(days=CALENDAR_WARNING_DAYS)
+    if calendar.covered(ahead):
+        return []
+    return ["The NSE trading calendar for %d is not in config/market/nse_calendar.json. This program will refuse to run once it "
+            "needs a date in that year (an expiry in %d can come up before 31 December). Add it from the NSE holiday "
+            "circular." % (ahead.year, ahead.year)]
+
+
+def feed_gate(verdict, fresh, now, exchange_time):
+    """A slot the candle guard lets through is still skipped for new entries when the feed cannot be shown to be current."""
+    if verdict.state == candle_guard.GO:
+        problem = fresh.problem(now, exchange_time)
+        if problem is not None:
+            return candle_guard.Verdict(candle_guard.SKIP, problem)
+    return verdict
 
 
 def ensure_candles_file(out_dir):
@@ -185,7 +277,10 @@ def ensure_candles_file(out_dir):
 
 def scenario_from_recording(folder, day, ctx):
     doc = csv_to_scenario.build(day.isoformat(), "recorded_%s" % day, os.path.join(folder, "candles.csv"),
-                                os.path.join(folder, "chain.csv"))
+                                os.path.join(folder, "chain.csv"), context_path=os.path.join(folder, "context.csv"),
+                                daily_path=os.path.join(folder, "daily.csv"),
+                                future_path=os.path.join(folder, "future_candles.csv"),
+                                premarket_path=os.path.join(folder, "premarket.json"))
     return parse_scenario(doc, ctx.specs, ctx.calendar, ctx.data_mode)
 
 
@@ -212,11 +307,16 @@ def start_dashboard(port, journal_dir, state_path):
 class Runner(object):
     """Glue between a clock, a source of data and the session. Used by both the live loop and the replay."""
 
-    def __init__(self, ctx, day, journal, mode, state_path=STATE_PATH, inbox=None, out=print, auto_entry=False):
-        self.session = LiveSession(ctx, TRADER_DIR, journal, day, auto_entry=auto_entry)
+    def __init__(self, ctx, day, journal, mode, state_path=STATE_PATH, inbox=None, out=print, auto_entry=False,
+                 advice_cfg=None, prior_week_loss=decimal.Decimal(0), book_journal=None,
+                 book_week_loss=decimal.Decimal(0)):
+        self.session = LiveSession(ctx, TRADER_DIR, journal, day, auto_entry=auto_entry, advice_cfg=advice_cfg,
+                                   prior_week_loss=prior_week_loss, book_journal=book_journal,
+                                   book_week_loss=book_week_loss)
         self.mode, self.state_path, self.inbox, self.out = mode, state_path, inbox or AnswerInbox(), out
         self._announced = set()
         self.problem = None
+        self.warnings = []
         self.poll_seconds = None
 
     def publish(self, now):
@@ -224,6 +324,7 @@ class Runner(object):
         view["mode"] = self.mode
         view["written_at"] = recorder.now_ist().isoformat()
         view["problem"] = self.problem
+        view["warnings"] = list(self.warnings)
         view["poll_seconds"] = self.poll_seconds
         return write_state(view, self.state_path)
 
@@ -259,6 +360,40 @@ class Runner(object):
         return summary
 
 
+def advice_config(a, ctx):
+    """The user's real limits for the advice card, or None. Never used to enter anything."""
+    path = a.advice_config
+    if path is None:
+        path = DEFAULT_ADVICE_CONFIG if os.path.exists(DEFAULT_ADVICE_CONFIG) else "none"
+    if path == "none" or ctx.selector_params is None:
+        return None
+    return config_mod.load_config(path)._replace(data_mode=ctx.data_mode)
+
+
+def books_text(cfg, advice_cfg):
+    paper = cfg.risk_per_trade_inr.quantize(decimal.Decimal("1"))
+    if advice_cfg is None:
+        return "No advice card (no advice config, or the profile has no selector). Paper risk per trade: INR %s." % paper
+    return ("ADVICE at your real limits: INR %s risk per trade. PAPER trades are a SHADOW BOOK at INR %s per trade, "
+            "for learning only." % (advice_cfg.risk_per_trade_inr.quantize(decimal.Decimal("1")), paper))
+
+
+def save_history(day, journal_dir, out_dir, ctx):
+    """Today's history row and the day's and week's reports. A failure here loses nothing: build them again later."""
+    trader = os.path.dirname(os.path.abspath(journal_dir))
+    history_dir, reports_dir = os.path.join(trader, "history"), os.path.join(trader, "reports")
+    try:
+        row = history_tool.build_day(day, journal_dir, history_dir=history_dir, ctx=ctx, day_dir=out_dir)
+        if row:
+            print("\nTODAY\n" + history_tool.describe(row))
+            _, daily_path = report_tool.write_daily(day, history_dir, reports_dir)
+            _, weekly_path = report_tool.write_weekly(day, history_dir, reports_dir, day + dt.timedelta(days=1),
+                                                      ctx.calendar)
+            print("\nreports: %s\n         %s" % (daily_path, weekly_path))
+    except (NiftyError, OSError, ValueError, KeyError) as e:
+        print("the day's history row could not be saved (%s). Run: python -m tools.history build" % e)
+
+
 def run_live(a):
     cfg = config_mod.load_config(a.config)
     if cfg.data_mode != "real_readonly":
@@ -278,35 +413,76 @@ def run_live(a):
     if ctx.calendar.session(day) is None:
         sys.exit("%s is not an NSE trading day. Use --replay to preview." % day)
     if not recorder.in_session(t):
-        sys.exit("The market is closed (%s IST). Start between 09:15 and 15:30 on a trading day, or use --replay."
+        sys.exit("The market is closed (%s IST). Start between 09:15 and 15:40 on a trading day, or use --replay."
                  % t.strftime("%a %H:%M"))
     try:
         expiry = recorder.resolve_expiry(token, a.expiry, today=day, min_days=ctx.strategy_params.min_days_to_expiry)
     except ur.UpstoxReadError as e:
         sys.exit("could not choose an expiry: %s" % e)
+    if not ctx.calendar.covered(dt.date.fromisoformat(expiry)):
+        sys.exit("refused: the expiry to be traded is %s, but there is no verified NSE calendar for %s. Add it to "
+                 "config/market/nse_calendar.json from the NSE holiday circular." % (expiry, expiry[:4]))
     out_dir = a.out_dir or os.path.join(PROJECT, "data", "recordings", day.isoformat())
     journal = journal_mod.Journal(os.path.join(a.journal_dir, "live_%s.jsonl" % day.isoformat()), "real",
                                   "live-%s-%s" % (day.isoformat(), t.strftime("%H%M%S")))
-    runner = Runner(ctx, day, journal, "LIVE", a.state_file, auto_entry=a.entry_mode == "auto")
+    try:
+        advice_cfg = advice_config(a, ctx)
+        week_loss = pipeline.week_loss_before(a.journal_dir, day)
+        book_journal, book_week_loss = None, decimal.Decimal(0)
+        if advice_cfg is not None:                      # the book that follows the advice, at the real limits
+            book_journal = journal_mod.Journal(os.path.join(a.journal_dir, "advicebook_%s.jsonl" % day.isoformat()),
+                                               "real", "advice-%s" % t.strftime("%H%M%S"))
+            book_week_loss = pipeline.week_loss_before(a.journal_dir, day, "advicebook")
+    except NiftyError as e:
+        sys.exit("refused: %s" % e)
+    runner = Runner(ctx, day, journal, "LIVE", a.state_file, auto_entry=a.entry_mode == "auto", advice_cfg=advice_cfg,
+                    prior_week_loss=week_loss, book_journal=book_journal, book_week_loss=book_week_loss)
     print("PAPER trading only: real Upstox quotes (read-only), SIMULATED fills, expiry %s. Recording to %s.\n"
           "Journal: %s. Ctrl+C stops the session." % (expiry, out_dir, journal.path))
     print(ENTRY_MODE_TEXT[a.entry_mode])
+    print(books_text(cfg, advice_cfg))
+    if week_loss:
+        print("Paper loss on earlier days this week: INR %s (counts against the weekly limit)." % week_loss)
     server = start_dashboard(a.port, a.journal_dir, a.state_file) if a.dashboard else None
     interval = max(a.interval, LIVE_MIN_POLL_SECONDS)
     runner.poll_seconds = interval
     recent = collections.deque(maxlen=KEEP_CHAINS)
     spot_log = collections.deque(maxlen=SPOT_LOG_POINTS)         # (time, spot) per snapshot: an independent price for the candle guard
     guard = candle_guard.CandleGuard()
-    failures = 0
+    context = context_recorder.ContextRecorder(token, out_dir, day)
+    context.start()
+    session = ctx.calendar.session(day)
+    if session is not None:                       # the day's global markets and GIFT NIFTY, for the direction reading
+        try:
+            context.premarket = premarket.ensure(token, out_dir, recorder.now_ist(), session.open)
+        except OSError as e:
+            print("WARNING: the pre-market snapshot could not be saved: %s" % e)
+    fresh = freshness.FeedFreshness(cfg.data_stale_after_seconds)
+    standing = calendar_warnings(ctx.calendar, day)
+    failures, said = 0, []
+
+    opening = [baseline_from_recording(out_dir, day, ctx)]       # today's first snapshot, kept across a restart
 
     def remember(stamp, spot, rows):
         recent.append(chain_doc(stamp, spot, rows))
+        if opening[0] is None and usable_baseline(recent[-1], day, ctx):
+            opening[0] = recent[-1]
         spot_log.append((dt.datetime.fromisoformat(stamp), decimal.Decimal(str(spot))))
     try:
         while True:
             t = recorder.now_ist()
+            exchange_time = context.poll(t)
+            events_now = events_mod.load(a.events_file)             # re-read, so an edit applies without a restart
+            runner.warnings = standing + [w for w in (events_mod.gap_text(events_now, day),
+                                                      context.problem and "context data: %s" % context.problem) if w]
+            if runner.warnings != said:
+                for line in runner.warnings:
+                    if line not in said:
+                        print("%s WARNING: %s" % (t.strftime("%H:%M:%S"), line))
+                said = list(runner.warnings)
             try:
-                recorder.record_snapshot(token, out_dir, t, expiry, a.window, sink=remember)
+                recorder.record_snapshot(token, out_dir, t, expiry, a.window, sink=remember, freshness=fresh,
+                                         exchange_time=exchange_time)
                 failures, runner.problem = 0, None
             except ur.UpstoxReadError as e:
                 failures += 1
@@ -321,13 +497,19 @@ def run_live(a):
             if (due and due[-1] != runner.session.last_slot) or not os.path.exists(os.path.join(out_dir, "candles.csv")):
                 try:
                     recorder.write_candles(token, out_dir, t)
+                    context.write_future_bars(t)
                 except ur.UpstoxReadError as e:
                     runner.problem = "candles failed: %s" % e
                     print("%s %s" % (t.strftime("%H:%M:%S"), runner.problem))
                 ensure_candles_file(out_dir)
+            market, why_not = usable_context(context.section(), day)
+            if why_not is not None and why_not not in runner.warnings:
+                runner.warnings.append(why_not)
             try:
-                runner.step(t, build_live_scenario(out_dir, day, ctx, recent),
-                            slot_gate=lambda slot, now=t: guard.check(slot, now, read_candles(out_dir), tuple(spot_log)))
+                runner.step(t, build_live_scenario(out_dir, day, ctx, recent, events_mod.scenario_events(events_now, day),
+                                                   market, opening[0]),
+                            slot_gate=lambda slot, now=t, seen=exchange_time: feed_gate(
+                                guard.check(slot, now, read_candles(out_dir), tuple(spot_log)), fresh, now, seen))
             except JournalError as e:
                 if runner.session.runner is None:                   # the session could not even open: retrying is pointless
                     print("%s the journal refused this run: %s" % (t.strftime("%H:%M:%S"), e))
@@ -351,6 +533,7 @@ def run_live(a):
     if runner.session.runner is not None and runner.session.runner.pm.active() and t.time() < recorder.CLOSE:
         print("WARNING: a paper position is still open and is no longer being managed.")
     runner.finish(t)
+    save_history(day, a.journal_dir, out_dir, ctx)
     if server is not None:
         print("The dashboard stays up. Ctrl+C to quit.")
         try:
@@ -391,8 +574,10 @@ def run_replay(a):
     stamp = dt.datetime.now().strftime("%H%M%S")
     journal = journal_mod.Journal(os.path.join(a.journal_dir, "liveview_%s_%s.jsonl" % (scenario.name, stamp)),
                                   source, "liveview-%s-%s" % (scenario.name, stamp))
-    runner = Runner(ctx, day, journal, "REPLAY", a.state_file, auto_entry=a.entry_mode == "auto")
+    advice_cfg = advice_config(a, ctx)
+    runner = Runner(ctx, day, journal, "REPLAY", a.state_file, auto_entry=a.entry_mode == "auto", advice_cfg=advice_cfg)
     print(ENTRY_MODE_TEXT[a.entry_mode])
+    print(books_text(cfg, advice_cfg))
     print("REPLAY of %s on a simulated clock (%s). Journal: %s" % (scenario.name, scenario.data_label, journal.path))
     server = start_dashboard(a.port, a.journal_dir, a.state_file) if a.dashboard else None
     times = replay_times(scenario, ctx, day)
@@ -424,9 +609,11 @@ def build_parser():
     p = argparse.ArgumentParser(description="Live PAPER trading on read-only Upstox quotes, with a local dashboard. "
                                 "Simulated fills only; nothing is ever sent to a broker.")
     p.add_argument("--config", default=DEFAULT_CONFIG, help="config JSON (live needs data_mode real_readonly)")
-    p.add_argument("--profile", default="adaptive", help="entry-rule profile in config/profiles/: adaptive (default: the "
-                   "selector reads the market and picks a debit spread, credit spread, iron condor or iron butterfly, or no "
-                   "trade), intraday (one fixed setup: opening-range breakout entered on a retest), human (votes on trend, "
+    p.add_argument("--advice-config", default=None, metavar="FILE|none",
+                   help="your real limits, for the advice card (default my_advice_config.json when it exists)")
+    p.add_argument("--profile", default="advisory", help="entry-rule profile in config/profiles/: advisory (default: bull "
+                   "put spread, bear call spread, iron condor or no trade), adaptive (the same rules, also offering debit "
+                   "spreads and the iron butterfly), intraday (one fixed setup: opening-range breakout entered on a retest), human (votes on trend, "
                    "looser), or default (the strict reference thresholds)")
     p.add_argument("--entry-mode", choices=("auto", "manual"), default="auto",
                    help="auto (default): paper entries and exits are automatic; manual: each entry waits for your yes")
@@ -436,6 +623,8 @@ def build_parser():
     p.add_argument("--expiry", default="auto", help="auto, a keyword such as next_week, or YYYY-MM-DD")
     p.add_argument("--window", type=int, default=1000, help="keep strikes within this many points of spot")
     p.add_argument("--out-dir", default=None, help="recording folder (default data/recordings/<date>)")
+    p.add_argument("--events-file", default=events_mod.DEFAULT_PATH,
+                   help="scheduled events (see python -m tools.events); no new entry on a day not reviewed")
     p.add_argument("--journal-dir", default=JOURNAL_DIR)
     p.add_argument("--state-file", default=STATE_PATH)
     p.add_argument("--dashboard", action="store_true", help="also serve the read-only dashboard from this process")

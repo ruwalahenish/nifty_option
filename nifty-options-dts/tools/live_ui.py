@@ -5,7 +5,7 @@ Layout, top to bottom
     overview     the readiness status, the next action in one sentence, a progress stepper, key facts and the day's numbers
     position     an open paper position with its unrealised P&L, or the ticket waiting for a human yes
     readiness    the checklist (market conditions, execution steps, optional confirmations) beside the expected entry
-    strategies   the four strategies side by side
+    strategies   the strategies the profile offers, side by side
     history      every decision of the day
     market       the price chart, the option chain, closed trades and events (the last three fold away)
 
@@ -18,7 +18,7 @@ import json
 import os
 import re
 
-from tools import charts
+from tools import charts, panels_ui
 from tools.ui_kit import (_dec, _hhmmss, _money, _table, badge, bar, esc, fold, kpi, money, page, pill, segbar, stepper)
 
 MAX_STATE_BYTES = 8 * 1024 * 1024
@@ -178,8 +178,9 @@ def _strategies_section(ready):
                 bar(done, total, "ok" if total and done == total else ""),
                 esc(done), esc(total), (" &middot; confidence %s" % esc(s.get("confidence"))) if s.get("confidence") is not None else "",
                 esc("%s: %s" % (_cap(first["name"]), first["detail"])) if first else "Every required condition holds."))
-    return ("<section id=strategies><div class=sec-head><h2>All four strategies</h2><span class=sub>how close each one is to qualifying</span></div>"
-            "<div class=strats>%s</div></section>" % "".join(cards))
+    heading = {2: "Both strategies", 4: "All four strategies"}.get(len(rows), "Strategies")
+    return ("<section id=strategies><div class=sec-head><h2>%s</h2><span class=sub>how close each one is to qualifying</span></div>"
+            "<div class=strats>%s</div></section>" % (heading, "".join(cards)))
 
 
 def _legend(legend):
@@ -389,6 +390,322 @@ def _empty_state(state_path):
             "data/recordings/YYYY-MM-DD --config my_real_config.json --dashboard</pre></div>" % esc(state_path))
 
 
+def _range_section(expected, chart=""):
+    """The three estimates side by side, and the three ranges around spot. Nothing is averaged."""
+    if not expected:
+        return ""
+    spot = _dec(expected.get("spot"))
+    rows = []
+    for label, key in (("Conservative", "conservative_points"), ("Base", "base_points"), ("Wide", "wide_points")):
+        points = _dec(expected.get(key))
+        known = points is not None and spot is not None
+        rows.append([label, "&plusmn; %s" % esc(points) if known else "<span class=mute>n/a</span>",
+                     esc(spot - points) if known else "-", esc(spot + points) if known else "-"])
+    vix, straddle, atr = expected.get("vix"), expected.get("straddle"), expected.get("atr")
+    methods = [
+        ["India VIX", esc(vix.get("one_day_points")) if vix else "-",
+         "VIX %s as of %s" % (esc(vix.get("value")), _hhmmss(vix.get("as_of"))) if vix else "not available"],
+        ["ATM straddle", esc(straddle.get("one_day_points")) if straddle else "-",
+         "%s points to expiry %s, divided by the square root of %s sessions (an assumption)" % (
+             esc(straddle.get("points_to_expiry")), esc(straddle.get("expiry")), esc(straddle.get("sessions_left")))
+         if straddle else "not available"],
+        ["14-day ATR (high to low)", esc(atr.get("atr14") or "-") if atr else "-",
+         "ATR 5: %s &middot; ATR 10: %s &middot; daily candles to %s" % (
+             esc(atr.get("atr5")), esc(atr.get("atr10")), esc(atr.get("last_candle"))) if atr else "not available"]]
+    out = ["<section id=range><div class=sec-head><h2>Expected range today</h2><span class=sub>around spot %s</span></div>"
+           "<div class=card>" % esc(expected.get("spot")), chart,
+           _table(["Range", "Points", "Low", "High"], rows), _table(["Method", "One-day points", "From"], methods)]
+    facts = []
+    previous, future = expected.get("previous_day"), expected.get("future")
+    if previous:
+        facts.append("Previous day %s: high %s, low %s, close %s" % (
+            previous.get("date"), previous.get("high"), previous.get("low"), previous.get("close")))
+    if future:
+        facts.append("NIFTY future %s, premium %s points" % (future.get("last"), future.get("premium_points")))
+        if future.get("vwap"):
+            facts.append("future %s its day VWAP %s" % ("above" if future.get("above_vwap") else "at or below",
+                                                        future.get("vwap")))
+    if facts:
+        out.append("<p>%s</p>" % esc(" · ".join(facts)))
+    for problem in expected.get("problems") or []:
+        out.append("<p class=fine>Missing: %s.</p>" % esc(problem))
+    out.append("<p class=fine>%s</p></div></section>" % esc(expected.get("note")))
+    return "".join(out)
+
+
+def _in_lakh(value, signed=False):
+    d = _dec(value)
+    if d is None:
+        return "-"
+    return ("%+.2f" if signed else "%.2f") % (d / 100000)
+
+
+def _zone_text(zones):
+    return ", ".join("%s (%s lakh, %s points away)" % (z.get("strike"), _in_lakh(z.get("oi")), z.get("points_from_spot"))
+                     for z in zones or []) or "none found"
+
+
+def _strike_list(items, field="oi_change"):
+    return ", ".join("%s (%s)" % (i.get("strike"), _in_lakh(i.get(field), field == "oi_change"))
+                     for i in items or []) or "none"
+
+
+def _quote_cells(side, mirrored):
+    """OI, change, volume, IV, bid / ask for one option; the call side is shown in the mirrored order."""
+    s = side or {}
+    iv = esc(s.get("iv") or "-")
+    if s.get("iv_change") is not None:
+        iv += " <span class=mute>(%s%s)</span>" % ("" if s["iv_change"].startswith("-") else "+", esc(s["iv_change"]))
+    price = "%s / %s" % (esc(s.get("bid") or "-"), esc(s.get("ask") or "-"))
+    if s.get("liquid") is False:
+        price = "<span class=mute title='%s'>%s *</span>" % (esc(", ".join(s.get("why_not") or [])), price)
+    cells = [_in_lakh(s.get("oi")), _in_lakh(s.get("oi_change"), True), _in_lakh(s.get("volume")), iv, price]
+    return cells if mirrored else cells[::-1]
+
+
+def _chain_section(a):
+    """Option-chain analysis. It describes positioning; it is not a direction call."""
+    if not a:
+        return ""
+    out = ["<section id=chain><div class=sec-head><h2>Option chain analysis</h2><span class=sub>expiry %s &middot; "
+           "at-the-money %s &middot; as of %s</span></div><div class=card>" % (
+               esc(a.get("expiry")), esc(a.get("atm_strike")), _hhmmss(a.get("as_of")))]
+    iv = a.get("atm_iv") or {}
+    since = " (change since %s: call %s, put %s)" % (
+        _hhmmss(iv.get("since")), iv.get("call_change") or "-", iv.get("put_change") or "-") if iv.get("since") else ""
+    facts = [("Put-call ratio", "open interest %s, volume %s" % (a.get("pcr_oi") or "-", a.get("pcr_volume") or "-")),
+             ("Resistance zones (call OI)", _zone_text(a.get("resistance_zones"))),
+             ("Support zones (put OI)", _zone_text(a.get("support_zones"))),
+             ("At-the-money IV", "call %s, put %s%s" % (iv.get("call") or "-", iv.get("put") or "-", since)),
+             ("Call OI added, lakh", _strike_list(a.get("call_additions"))),
+             ("Put OI added, lakh", _strike_list(a.get("put_additions"))),
+             ("Call OI unwound, lakh", _strike_list(a.get("call_unwinding"))),
+             ("Put OI unwound, lakh", _strike_list(a.get("put_unwinding"))),
+             ("Most traded calls, lakh", _strike_list(a.get("call_volume_leaders"), "volume")),
+             ("Most traded puts, lakh", _strike_list(a.get("put_volume_leaders"), "volume"))]
+    out.append(_table(["What", "Strikes and figures"], [[esc(k), esc(v)] for k, v in facts]))
+    if a.get("implied_forward"):
+        out.append("<p class=fine>At-the-money call and put prices imply a forward of %s against spot %s. The data "
+                   "service's call and put IV can differ for that reason alone: compare each side with its own earlier "
+                   "value, not one with the other.</p>" % (esc(a["implied_forward"]), esc(a.get("spot"))))
+    if a.get("observations"):
+        out.append("<ul>%s</ul>" % "".join("<li>%s</li>" % esc(t) for t in a["observations"]))
+    heads = ["OI", "Change", "Volume", "IV", "Bid / ask"]
+    rows = []
+    for r in a.get("rows") or []:
+        strike = "<b>%s</b>" % esc(r.get("strike")) if r.get("atm") else esc(r.get("strike"))
+        rows.append(_quote_cells(r.get("ce"), True) + [strike] + _quote_cells(r.get("pe"), False))
+    detail = _table(["Call " + h for h in heads] + ["Strike"] + ["Put " + h for h in heads[::-1]], rows)
+    detail += ("<p class=fine>OI, change and volume are in lakh (100,000) units. Change is against the previous day's close. "
+               "* does not pass the liquidity limits.</p>")
+    out.append(fold("chain-detail", "Strike by strike", detail, meta="%d strikes" % len(rows)))
+    for problem in a.get("problems") or []:
+        out.append("<p class=fine>Missing: %s.</p>" % esc(problem))
+    covered = a.get("strikes_covered") or ["-", "-"]
+    out.append("<p class=fine>%s Totals cover strikes %s to %s only.</p></div></section>" % (
+        esc(a.get("note")), esc(covered[0]), esc(covered[1])))
+    return "".join(out)
+
+
+LEVEL_TONE = {"STRONG_BULLISH": "ok", "BULLISH": "ok", "NEUTRAL": "info", "BEARISH": "warn", "STRONG_BEARISH": "warn"}
+VOTE_WORD = {1: "bullish", -1: "bearish", 0: "neutral"}
+
+
+def _move_cell(quote):
+    q = quote or {}
+    last, previous = _dec(q.get("last")), _dec(q.get("prev_close"))
+    if last is None or not previous:
+        return "not available"
+    when = str(q.get("last_trade_time") or "")[:16].replace("T", " ")
+    return "%s (%+.2f%%) <span class=mute>%s</span>" % (esc(q.get("last")), (last / previous - 1) * 100, esc(when))
+
+
+def _premarket_fold(doc):
+    if not doc:
+        return ""
+    rows = [["GIFT NIFTY", _move_cell(doc.get("gift_nifty"))], ["India VIX", _move_cell(doc.get("india_vix"))]]
+    rows += [[esc(name.replace("_", " ")), _move_cell(q)] for name, q in sorted((doc.get("global") or {}).items())]
+    flows = doc.get("flows") or {}
+    for key, label in (("fii_cash", "FII cash, net crore"), ("dii_cash", "DII cash, net crore")):
+        row = flows.get(key) or {}
+        buy, sell = _dec(row.get("buy_amount")), _dec(row.get("sell_amount"))
+        rows.append([label, "not available" if buy is None or sell is None else "%+.0f <span class=mute>%s</span>" % (
+            buy - sell, esc(row.get("date")))])
+    futures = flows.get("fii_index_futures") or {}
+    if futures.get("total_long_contracts"):
+        rows.append(["FII index futures", "%s long, %s short <span class=mute>%s</span>" % (
+            esc(futures.get("total_long_contracts")), esc(futures.get("total_short_contracts")), esc(futures.get("date")))])
+    inner = _table(["Item", "Value"], rows)
+    if doc.get("news"):
+        inner += "<p class=fine><b>Headlines (not scored)</b></p><ul>%s</ul>" % "".join(
+            "<li>%s <span class=mute>%s</span></li>" % (esc(n.get("heading")), esc(str(n.get("published"))[:16].replace("T", " ")))
+            for n in doc["news"])
+    inner += "".join("<p class=fine>Missing: %s.</p>" % esc(p) for p in doc.get("problems") or [])
+    inner += "<p class=fine>FII / DII amounts are read as rupees crore from their size; the service's documentation says INR.</p>"
+    return fold("premarket", "Pre-market snapshot", inner, meta="collected %s" % _hhmmss(doc.get("collected_at")))
+
+
+def _market_direction_section(direction, premarket):
+    """The five-level reading with its evidence. A description of what is known, not a forecast."""
+    if not direction:
+        return ""
+    level = str(direction.get("level") or "UNAVAILABLE")
+    out = ["<section id=direction><div class=sec-head><h2>Market direction</h2><span class=sub>as of %s%s</span></div>"
+           "<div class=card><div class=hero-head>%s<span class=asof>confidence %s &middot; score %s &middot; %s%% of the "
+           "evidence available</span></div>" % (
+               _hhmmss(direction.get("as_of")), " &middot; provisional" if direction.get("provisional") else "",
+               badge(level.replace("_", " "), LEVEL_TONE.get(level, "mute"), big=True), esc(direction.get("confidence")),
+               esc(direction.get("score")), esc(direction.get("coverage_pct")))]
+    lean = level not in ("NEUTRAL", "UNAVAILABLE")
+    for title, key in (("Supporting" if lean else "Neutral evidence", "supporting"),
+                       ("Conflicting" if lean else "Pulling either way", "conflicting"), ("Cautions", "cautions"),
+                       ("This reading is wrong if", "invalidation")):
+        if direction.get(key):
+            out.append("<p class=fine><b>%s</b></p><ul>%s</ul>" % (
+                title, "".join("<li>%s</li>" % esc(t) for t in direction[key])))
+    rows = [[esc(f.get("name")), esc(VOTE_WORD.get(f.get("vote"), "not judged")), esc(f.get("weight")), esc(f.get("detail"))]
+            for f in direction.get("factors") or []]
+    out.append(fold("direction-factors", "Every factor", _table(["Factor", "Vote", "Weight", "Detail"], rows, num=(2,)),
+                    meta="%d factors" % len(rows)))
+    out.append(_premarket_fold(premarket))
+    out.append("<p class=fine>%s</p></div></section>" % esc(direction.get("note")))
+    return "".join(out)
+
+
+def _scorecard_fold(cards):
+    if not cards:
+        return ""
+    inner = []
+    for card in cards:
+        rows = [[esc(f.get("name")), "-" if f.get("points") is None else "%s / 2" % esc(f.get("points")),
+                 esc(f.get("detail"))] for f in card.get("factors") or []]
+        score = ("not scored (no setup)" if card.get("score") is None else
+                 "%s of 100 on %s of 9 factors" % (esc(card.get("score")), esc(card.get("judged"))))
+        why = "".join("<li>%s</li>" % esc(t) for t in card.get("decision_reasons") or [])
+        inner.append("<p><b>%s</b>: %s &middot; %s</p>%s%s" % (
+            esc(card.get("strategy")), esc(card.get("decision") or ("qualifies" if card.get("eligible") else
+                                                                    "does not qualify")), score,
+            "<ul class=fine>%s</ul>" % why if why else "", _table(["Factor", "Points", "Why"], rows)))
+    inner.append("<p class=fine>A checklist score, not a probability of winning. It explains a setup; it does not decide.</p>")
+    return fold("advice-score", "Scorecard of each strategy", "".join(inner), meta="nine factors")
+
+
+ADVICE_TONE = {"TRADE": "ok", "WAITING_CONFIRMATION": "warn", "NO_TRADE": "mute"}
+
+
+def _trade_table(trade, entry_window):
+    """The exact trade: observed quotes, the limit to use and the expected fill kept apart; exits for the whole position."""
+    rows = "".join(
+        "<tr><td><span class='side %s'>%s</span></td><td>%s %s</td><td>%s</td><td class=r>%s</td><td class=r>%s</td>"
+        "<td class=r><b>%s</b></td><td class=r>%s</td><td class=r>%s</td></tr>" % tuple(esc(l.get(k)) for k in (
+            "action", "action", "strike", "type", "expiry", "quoted_bid", "quoted_ask", "limit_price",
+            "estimated_fill", "quantity")) for l in trade.get("legs") or [])
+    stop, target = trade.get("stop") or {}, trade.get("target") or {}
+    out = ["<div class=tbl><table class=legs><tr><th>Action</th><th>Strike</th><th>Expiry</th><th class=r>Bid seen</th>"
+           "<th class=r>Ask seen</th><th class=r>Limit price</th><th class=r>Expected fill</th><th class=r>Quantity</th></tr>"
+           "%s</table></div>" % rows]
+    out.append("<p>Net credit %s points at the quotes, %s expected after slippage &middot; breakeven %s</p>" % (
+        esc(trade.get("net_credit_points_quoted")), esc(trade.get("net_credit_points_estimated")),
+        esc(" / ".join(trade.get("breakevens_at_expiry") or []))))
+    out.append("<p><b>Max loss INR %s</b> &middot; max profit INR %s &middot; reward to risk %s &middot; both after costs "
+               "(INR %s) and slippage (INR %s)</p>" % tuple(esc(trade.get(k)) for k in (
+                   "max_loss_net_inr", "max_profit_net_inr", "net_reward_to_risk", "transaction_costs_inr",
+                   "slippage_allowance_inr")))
+    out.append("<p class=fine><b>Stop:</b> buy the whole position back at %s points (loss about INR %s before costs)</p>"
+               "<p class=fine><b>Target:</b> buy it back at %s points (profit about INR %s before costs)</p>"
+               "<p class=fine><b>Time exit:</b> %s IST &middot; <b>Invalid on:</b> %s</p>" % (
+                   esc(stop.get("buy_back_at_points")), esc(stop.get("loss_inr")), esc(target.get("buy_back_at_points")),
+                   esc(target.get("profit_inr")), esc(trade.get("time_exit")), esc(trade.get("invalidation"))))
+    window = " Entry window %s IST." % " to ".join(esc(x) for x in entry_window) if entry_window else ""
+    out.append("<p class=fine>%s%s No probability of profit is shown: none has been validated. After you trade, record "
+               "what you really got with <code>python -m tools.history fill</code>.</p>" % (esc(trade.get("note")), window))
+    return "".join(out)
+
+
+def _advice_book(book):
+    """What following the advice has done today. Always simulated."""
+    if not book:
+        return ""
+    trades = book.get("trades") or []
+    if not trades:
+        return "<p class=fine><b>Advice book (simulated):</b> no entry today.</p>"
+    rows = [[esc(t.get("strategy")), _hhmmss(t.get("entry_time")),
+             esc(", ".join("%s %s" % (l.get("side"), l.get("contract")) for l in t.get("legs") or [])),
+             esc((t.get("exit_reason") or "closed").replace("_", " ")) if t.get("closed") else "open",
+             _money(t.get("net_pnl_inr"))] for t in trades]
+    return ("<p class=fine><b>Advice book (simulated):</b> the paper trades from following this card. Not your account.</p>"
+            + _table(["Strategy", "Entered", "Legs", "State", "Net INR"], rows, num=(4,)))
+
+
+def _advice_card(advice, paper_limits, moment, book=None):
+    """What the system recommends at the user's real limits. Prices older than their validity are not shown as usable."""
+    status = advice.get("status")
+    limits = advice.get("limits") or {}
+    expired = False
+    if status == "TRADE":
+        try:
+            expired = moment > datetime.datetime.fromisoformat(advice["prices_valid_until"])
+        except (KeyError, ValueError, TypeError):
+            expired = True
+    title = {"TRADE": "TRADE", "WAITING_CONFIRMATION": "WAIT", "NO_TRADE": "NO TRADE"}.get(status, status or "-")
+    out = ["<section id=advice><div class='card%s'><div class=hero-head><span class=fine style='text-transform:uppercase;"
+           "letter-spacing:.06em'>Advice at your real limits</span>%s<span class=asof>as of %s &middot; risk per trade "
+           "INR %s</span></div>" % (" accent" if status == "TRADE" and not expired else "",
+                                    badge(title, "warn" if expired else ADVICE_TONE.get(status, "mute"), big=True),
+                                    _hhmmss(advice.get("decision_time")), esc(limits.get("risk_per_trade_inr")))]
+    reasons = advice.get("reasons") or []
+    if status == "TRADE":
+        setup, rules, trade = advice.get("setup") or {}, advice.get("exit_rules") or {}, advice.get("trade")
+        out.append("<p class=lead>%s &middot; expiry %s &middot; %s lot (%s units)</p>" % (
+            esc(advice.get("strategy")), esc(setup.get("expiry")), esc(setup.get("lots")), esc(setup.get("units"))))
+        if expired:
+            out.append("<div class='alert warn'><span class=ic aria-hidden=true>!</span><div><b>These prices have "
+                       "expired.</b> Do not act on them: wait for the next 5-minute check.</div></div>")
+        else:
+            out.append("<p class=fine>Prices valid until %s IST.</p>" % _hhmmss(advice.get("prices_valid_until")))
+        if trade:
+            out.append(_trade_table(trade, advice.get("entry_window")))
+        else:
+            out.append("<div class='alert warn'><span class=ic aria-hidden=true>!</span><div><b>The exact trade could not "
+                       "be worked out.</b> This is not something to act on.</div></div>")
+        out.append(fold("advice-why", "Why, entry conditions and early exits", "<ul>%s</ul>" % "".join(
+            "<li>%s</li>" % esc(t) for t in [r.get("text") for r in reasons] + list(advice.get("trigger") or [])
+            + ["Early exit: %s" % x for x in rules.get("early_exit") or []])))
+    else:
+        if status == "WAITING_CONFIRMATION":
+            out.append("<p class=lead>%s qualifies at your limits.</p>" % esc(advice.get("strategy")))
+        out.append("<ul>%s</ul>" % "".join("<li>%s</li>" % esc(r.get("text")) for r in reasons[:4]))
+    out.append(_advice_book(book))
+    out.append(_scorecard_fold(advice.get("scorecard")))
+    out.append("<p class=fine>%s</p><p class=fine>The <b>paper shadow book</b> further down (INR %s risk per trade) is "
+               "kept for learning. It is not advice for your money.</p></div></section>" % (
+                   esc(advice.get("note")), esc((paper_limits or {}).get("risk_per_trade_inr"))))
+    return "".join(out)
+
+
+def _range_chart(st):
+    """The range chart with the price now and the nearest open-interest support and resistance."""
+    chain = st.get("chain_analysis") or {}
+
+    def nearest(key):
+        zones = chain.get(key) or []
+        near = sorted(zones, key=lambda z: abs(_dec(z.get("points_from_spot")) or 0))
+        return near[0].get("strike") if near else None
+    return charts.range_svg((st.get("market") or {}).get("spot"), st.get("expected_range"),
+                            nearest("support_zones"), nearest("resistance_zones"))
+
+
+def _past_days(journal_dir):
+    """The saved history rows beside the journal folder, or None when there is no folder to look in."""
+    if not journal_dir:
+        return None
+    from tools import history                     # here: the history tool imports the trading core
+    try:
+        return history.saved_rows(os.path.join(os.path.dirname(os.path.abspath(journal_dir)), "history"))
+    except Exception:                             # a damaged history file must not take the live page down
+        return None
+
+
 def live_fragment(state_path, journal_dir=None, now=None):
     """The inside of the Live page. The page swaps it in place every second, so the figures move without a reload."""
     now = now or datetime.datetime.now(datetime.timezone.utc)
@@ -413,9 +730,18 @@ def live_fragment(state_path, journal_dir=None, now=None):
     nxt = (st.get("slots") or {}).get("next")
     market, totals = st.get("market") or {}, st.get("totals")
 
-    nav = "".join("<a href='#%s'>%s</a>" % (i, label) for i, label in (
-        ("overview", "Overview"), ("position", "Position"), ("readiness", "Readiness"), ("strategies", "Strategies"),
-        ("history", "History"), ("market", "Market")) if i != "strategies" or ready)
+    advisory = st.get("real_limits") is not None        # advice at real limits: the seven sections come first
+    links = [("direction", "Direction"), ("range", "Range"), ("chain", "Chain")]
+    paper = [("position", "Position"), ("readiness", "Readiness"), ("strategies", "Strategies"), ("history", "Decisions"),
+             ("market", "Activity")]
+    if advisory:                                        # the shadow book's own sections follow its one link
+        links = ([("today", "Today"), ("advice", "Advice")] + links + [("risk", "Risk"), ("pastdays", "History"),
+                                                                       ("shadow", "Shadow")])
+    else:
+        links = ([("advice", "Advice")] + links[:1] + [("overview", "Overview")] + paper[:3] + links[1:] + paper[3:])
+    present = {"advice": st.get("advice"), "direction": st.get("direction"), "range": st.get("expected_range"),
+               "chain": st.get("chain_analysis"), "strategies": ready, "pastdays": journal_dir}
+    nav = "".join("<a href='#%s'>%s</a>" % (i, label) for i, label in links if i not in present or present[i])
     topbar = ("<div class=topbar><div class=tb-brand><a href='/' title='All journals' aria-label='All journals'>&larr;</a> NIFTY paper trader</div>"
               "<nav class=tb-nav aria-label='Sections'>%s</nav><div class=tb-right><span><span class='dot%s'></span>%s</span>%s</div></div>"
               "<div class=meta-row>%s<span>%s &middot; %s &middot; market time %s</span></div>" % (
@@ -429,9 +755,31 @@ def live_fragment(state_path, journal_dir=None, now=None):
                      "a while" if age is None else "%d s" % age))
     if st.get("problem"):
         body += "<div class='alert warn'><span class=ic aria-hidden=true>!</span><div>%s</div></div>" % esc(st["problem"])
+    for warning in st.get("warnings") or []:
+        body += "<div class='alert warn'><span class=ic aria-hidden=true>!</span><div>%s</div></div>" % esc(warning)
     if st.get("kill_switch"):
         body += "<div class=alert><span class=ic aria-hidden=true>!</span><div><b>KILL switch is on.</b> No new paper entry will be made.</div></div>"
     body += _technical_alerts(ready)
+    if advisory:
+        body += panels_ui.overview_section(st)
+    if st.get("advice"):
+        moment = now
+        if mode != "LIVE":                                  # a replay runs on its own clock
+            try:
+                moment = datetime.datetime.fromisoformat(st["updated_at"])
+            except (KeyError, ValueError, TypeError):
+                moment = now
+        body += _advice_card(st["advice"], st.get("limits"), moment, st.get("advice_book"))
+    elif advisory:
+        body += ("<section id=advice><div class='card flat'><span class=mute>No recommendation yet: the first one is made at "
+                 "the first 5-minute check.</span></div></section>")
+    body += _market_direction_section(st.get("direction"), st.get("premarket"))
+    if advisory:
+        body += _range_section(st.get("expected_range"), _range_chart(st)) + _chain_section(st.get("chain_analysis"))
+        body += panels_ui.risk_section(st) + panels_ui.past_days_section(_past_days(journal_dir))
+        body += ("<section id=shadow><div class=sec-head><h2>Paper shadow book</h2><span class=sub>a separate learning "
+                 "book at INR %s risk per trade; not advice for your money</span></div></section>" % (
+                     "{:,.0f}".format(_dec((st.get("limits") or {}).get("risk_per_trade_inr")) or 0)))
 
     tiles = [kpi("NIFTY spot", "<span class=num>%s</span>" % esc(market.get("spot") or "-"),
                  "quote age %s s" % esc(market.get("data_age_seconds")) if market else "", wide=True)]
@@ -466,6 +814,9 @@ def live_fragment(state_path, journal_dir=None, now=None):
         body += _strategies_section(ready)
     else:
         body += _setup_rules_card(d.get("setup")) + _selector_card(d.get("selector"))
+    if not advisory:
+        body += _range_section(st.get("expected_range"), _range_chart(st))
+        body += _chain_section(st.get("chain_analysis"))
     body += _history_card(st.get("decision_history"))
     body += _market_section(st)
 

@@ -16,7 +16,7 @@ CHECKS (all are run; every failure is recorded)
     not stale, same day), entry window and flat-by time, no overnight position, no expired contract, lot size
     agrees with the contract layer, no uncovered short, lots <= min(max_lots, HARD_MAX_LOTS) counting open
     positions, trades today < max_trades_per_day, per-trade defined risk, daily loss limit, remaining daily risk
-    capacity (open risk reserved counts), capital committed <= account capital, no averaging (no overlap with an
+    capacity (open risk reserved counts), weekly loss limit and remaining weekly capacity (when configured), capital committed <= account capital, no averaging (no overlap with an
     open position), no re-use of a candidate, no recovery trade that was not decided after the loss.
 
 APPROVAL
@@ -70,6 +70,8 @@ def config_fingerprint(cfg):
     keys = ("account_capital_inr", "risk_per_trade_pct", "max_daily_loss_pct", "max_lots", "max_trades_per_day",
             "risk_basis", "slippage_points_per_leg", "entry_window_start_ist", "entry_window_end_ist", "flat_by_ist",
             "allow_averaging", "allow_overnight", "data_mode", "data_stale_after_seconds", "paper")
+    if cfg.max_weekly_loss_pct is not None:           # only when set, so older fingerprints stay the same
+        keys += ("max_weekly_loss_pct",)
     blob = json.dumps({k: str(getattr(cfg, k)) for k in keys}, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
 
@@ -233,7 +235,7 @@ def _calc_json(calc):
 
 
 # ---- the decision ----------------------------------------------------------------------------------------------
-def evaluate(candidate, ledger, now, cfg, cost_engine, specs, calendar, kill_dir):
+def evaluate(candidate, ledger, now, cfg, cost_engine, specs, calendar, kill_dir, prior_week_loss=Decimal(0)):
     """Decide APPROVED or BLOCKED for `candidate` at `now`, given the day's `ledger`. Pure: nothing is recorded.
 
     Raises LiveTradingNotSupported if paper mode is not intact (that is a hard refusal, not a decision).
@@ -256,6 +258,8 @@ def evaluate(candidate, ledger, now, cfg, cost_engine, specs, calendar, kill_dir
         "max_lots_effective": effective_max_lots(cfg), "hard_max_lots": HARD_MAX_LOTS,
         "entry_window_ist": [cfg.entry_window_start_ist, cfg.entry_window_end_ist], "flat_by_ist": cfg.flat_by_ist,
         "quote_stale_after_seconds": cfg.data_stale_after_seconds, "allow_averaging": False, "allow_overnight": False}
+    if cfg.max_weekly_loss_inr is not None:
+        limits.update(max_weekly_loss_inr=str(cfg.max_weekly_loss_inr), week_loss_before_today_inr=str(prior_week_loss))
     before = ledger.snapshot(cfg.max_daily_loss_inr)
     fps = {"config": config_fingerprint(cfg), "candidate": cid}
 
@@ -351,6 +355,15 @@ def evaluate(candidate, ledger, now, cfg, cost_engine, specs, calendar, kill_dir
                   "(limit %s - realized loss %s - open risk reserved %s)" % (
                       risk, before.remaining_daily_risk_capacity_inr, cfg.max_daily_loss_inr,
                       before.realized_loss_used_inr, before.open_risk_reserved_inr))
+        if cfg.max_weekly_loss_inr is not None:
+            week_used = prior_week_loss + before.realized_loss_used_inr
+            if week_used >= cfg.max_weekly_loss_inr:
+                block("WEEKLY_LOSS_LIMIT_REACHED", "realized loss this week %s has reached the weekly limit %s" % (
+                    week_used, cfg.max_weekly_loss_inr))
+            if risk > max(Decimal(0), cfg.max_weekly_loss_inr - week_used - before.open_risk_reserved_inr):
+                block("WEEKLY_RISK_CAPACITY_EXCEEDED", "defined risk %s exceeds what is left of the weekly limit %s "
+                      "(realized loss this week %s, open risk reserved %s)" % (
+                          risk, cfg.max_weekly_loss_inr, week_used, before.open_risk_reserved_inr))
         if before.capital_committed_inr + committed > cfg.account_capital_inr:
             block("CAPITAL_EXCEEDED", "capital committed %s + %s exceeds account capital %s" % (
                 before.capital_committed_inr, committed, cfg.account_capital_inr))
@@ -411,13 +424,17 @@ class RiskManager(object):
     approval cannot be obtained twice for the same exposure. confirm_entry() is what any later entry step must
     call: it refuses a modified candidate, a changed quantity, a reused approval or an active kill switch."""
 
-    def __init__(self, cfg, cost_engine, specs, calendar, kill_dir, day):
+    def __init__(self, cfg, cost_engine, specs, calendar, kill_dir, day, prior_week_loss=Decimal(0)):
         paper_only.assert_paper_only(cfg)
         if kill_dir is None:
             raise ValueError("kill_dir is required")
         self._cfg, self._costs, self._specs, self._calendar, self._kill = cfg, cost_engine, specs, calendar, kill_dir
         self._ledger = ledger_mod.DayLedger(day, cfg.account_capital_inr)
         self._confirmed = set()
+        self._prior_week_loss = Decimal(prior_week_loss)     # net losses of this week's earlier days
+
+    def week_loss_used(self):
+        return self._prior_week_loss + self.snapshot().realized_loss_used_inr
 
     @property
     def ledger(self):
@@ -435,7 +452,8 @@ class RiskManager(object):
         return self.snapshot()
 
     def request_entry(self, candidate, now):
-        d = evaluate(candidate, self._ledger, now, self._cfg, self._costs, self._specs, self._calendar, self._kill)
+        d = evaluate(candidate, self._ledger, now, self._cfg, self._costs, self._specs, self._calendar, self._kill,
+                     self._prior_week_loss)
         if d.outcome == APPROVED:
             self._ledger = self._ledger.with_opened(d.approval, d.now)
         return d

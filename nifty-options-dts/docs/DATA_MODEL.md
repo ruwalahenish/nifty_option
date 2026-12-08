@@ -18,7 +18,7 @@ All immutable. Prices are `Decimal` (binary floats are rejected). Times are time
 |---|---|
 | `Candle` | start, interval, open, high, low, close, volume (None for the index, which has no traded volume) |
 | `OptionContract` | underlying, expiry (date), strike, `CE` or `PE`. Equal fields mean the same contract. |
-| `OptionQuote` | contract, timestamp, bid, ask, last traded price, bid and ask quantity, volume, open interest. Anything the source lacks is `None`, never `0`. **No lot size.** |
+| `OptionQuote` | contract, timestamp, bid, ask, last traded price, bid and ask quantity, volume, open interest, and optionally `iv` (percent) and `previous_oi` (open interest at the previous day's close). Anything the source lacks is `None`, never `0`. **No lot size.** |
 | `OptionChain` | snapshot time, spot, all quotes at that moment (several expiries allowed), a `data_label` and a source name |
 | `Event` | a dated or timed scheduled event with an impact level |
 
@@ -80,3 +80,19 @@ Synthetic: a seeded random walk for the index and a Black-76 model (zero rates, 
 | `missing_invalid_data` | 2026-09-30 | loads but has candle gaps, a stale snapshot, one-sided and zero bids, missing strikes, open interest and volume, and a missing snapshot |
 
 `tests/fixtures/invalid/` holds 15 files that must each be rejected, with the expected error code written inside the file. Fixture prices are not real and show nothing about how any strategy would perform.
+
+## Optional market context
+
+A scenario may carry a `context` object beside `candles`, `chains` and `events`. Files without it load as before.
+
+| Key | Rows |
+|---|---|
+| `vix` | `time` (when received), `value`, optional `exchange_time` |
+| `future` | `time`, `value`, optional `vwap` (the exchange's day VWAP), `exchange_time` and `prev_close` |
+| `future_bars` | the future's 5-minute candles of the day, with volume (the index has none) |
+| `premarket` | one object with `collected_at`; it is used only from that time on |
+| `daily` | `date`, `open`, `high`, `low`, `close` of past sessions only: the day itself is refused as look-ahead |
+
+A decision uses only rows received by its time, and ignores a VIX or future value older than 300 seconds.
+`tools/csv_to_scenario.py --context context.csv --daily daily.csv --future-candles future_candles.csv --premarket premarket.json`
+builds the section from a recording.

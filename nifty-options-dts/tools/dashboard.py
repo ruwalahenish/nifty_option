@@ -31,6 +31,9 @@ PROJECT = os.path.dirname(HERE)
 if PROJECT not in sys.path:
     sys.path.insert(0, PROJECT)
 
+from nifty_core.advisory import daily                    # noqa: E402
+from nifty_core.errors import NiftyError                     # noqa: E402
+from nifty_core.history import outcome                     # noqa: E402
 from nifty_core.journal import journal as journal_mod    # noqa: E402
 from nifty_core.journal import report as report_mod      # noqa: E402
 # The shell, the components, the charts and the Live page live in their own modules; the names are re-exported here.
@@ -38,6 +41,9 @@ from tools.charts import LEVEL_STYLE, _chain_table, _epoch, equity_svg, gauge_sv
 from tools.live_ui import (HEX16, LIVE_SCRIPT, MAX_STATE_BYTES, STALE_AFTER_SECONDS, _history_card, _legs_table,     # noqa: E402,F401
                            _open_position_card, _readiness_card, _selector_card, _setup_rules_card, live_fragment,
                            load_live_state, render_live)
+from tools import history as history_tool                # noqa: E402
+from tools import panels_ui, risk_page                     # noqa: E402
+from tools import report as report_tool                      # noqa: E402
 from tools.ui_kit import CSS, NOTICE, _dec, _hhmmss, _money, _table, esc, money, page          # noqa: E402,F401
 
 DEFAULT_DIR = os.path.join(PROJECT, "trader", "journal")
@@ -65,6 +71,21 @@ def _authorized(header):
     return hmac.compare_digest(user_pass.partition(":")[2].encode(), pw.encode())
 
 
+LOCAL_HOSTS = ("127.0.0.1", "localhost", "[::1]")
+SECURITY_HEADERS = (("Cache-Control", "no-store"), ("X-Content-Type-Options", "nosniff"), ("X-Frame-Options", "DENY"),
+                    ("Referrer-Policy", "no-referrer"))
+
+
+def _local_host(header):
+    """True when the request was addressed to this computer by name. Without this, a web page could point its own domain
+    at 127.0.0.1 and read the dashboard through the visitor's browser (DNS rebinding)."""
+    if header is None:                                      # not a browser: browsers always send Host
+        return True
+    name = header.strip().lower()
+    name = name.split("]")[0] + "]" if name.startswith("[") else name.split(":")[0]
+    return name in LOCAL_HOSTS
+
+
 def list_journals(folder):
     """Names of the .jsonl files directly inside folder (no sub-folders)."""
     if not os.path.isdir(folder):
@@ -81,7 +102,9 @@ def render_index(folder):
         rows.append(["<a href='/journal?name=%s'>%s</a>" % (esc(n), esc(n)), esc(rep.get("data_source")),
                      esc(rep.get("runs", "")), esc(rep.get("completed_trades", "")),
                      esc(status)])
-    body = "<p><a href='/live'>Live paper session &rarr;</a></p><h1>Paper-trading journals</h1>"
+    body = ("<p><a href='/live'>Live paper session &rarr;</a> &middot; <a href='/risk'>Risk calculator</a> &middot; "
+            "<a href='/history'>Past days</a> &middot; <a href='/report'>Paper report</a></p>"
+            "<h1>Paper-trading journals</h1>")
     if rows:
         body += "<div class=card>%s</div>" % _table(["journal", "data", "runs", "completed trades", "chain"], rows, (2, 3))
     else:
@@ -162,6 +185,30 @@ def render_journal(folder, name):
     return page(name, body, refresh=15)
 
 
+def _history_dir(folder):
+    return os.path.join(os.path.dirname(os.path.abspath(folder)), "history")
+
+
+def _past(folder, url):
+    """The history page or the weekly report; a damaged history file is said plainly instead of failing."""
+    try:
+        rows = history_tool.saved_rows(_history_dir(folder))
+        if url.path == "/history":
+            return 200, panels_ui.history_page(rows)
+        today = datetime.datetime.now(history_tool.IST).date()
+        given = (parse_qs(url.query).get("date") or [""])[0][:10]
+        try:
+            day = datetime.date.fromisoformat(given) if given else today
+        except ValueError:
+            day = today
+        if not 2000 <= day.year <= 2100:
+            day = today
+        return 200, panels_ui.report_page(rows, day, report_tool.absent_days(rows, day, today))
+    except (NiftyError, KeyError, TypeError) as e:
+        return 200, page("History", "<h1>The saved history cannot be read</h1><p>%s</p><p>The file is "
+                         "trader/history/history_real.jsonl. Nothing has been changed.</p>" % esc(e))
+
+
 def route(folder, raw_path, live_state=None):
     """Return (status, html text). Pure function, so it is tested without opening a socket."""
     url = urlparse(raw_path)
@@ -171,6 +218,10 @@ def route(folder, raw_path, live_state=None):
         if "fragment" in parse_qs(url.query):
             return 200, live_fragment(live_state or DEFAULT_LIVE_STATE, folder)
         return 200, render_live(live_state or DEFAULT_LIVE_STATE, folder)
+    if url.path == "/risk":
+        return 200, risk_page.render(url.query, live_state or DEFAULT_LIVE_STATE)
+    if url.path in ("/history", "/report"):
+        return _past(folder, url)
     if url.path == "/journal":
         name = (parse_qs(url.query).get("name") or [""])[0]
         out = render_journal(folder, name)
@@ -179,15 +230,27 @@ def route(folder, raw_path, live_state=None):
     return 404, page("Not found", "<h1>Not found</h1><p><a href='/'>Journals</a></p>")
 
 
-def api_route(raw_path, live_state=None):
+def api_route(raw_path, live_state=None, history_dir=None, now=None):
     """Structured decision details as JSON: (status, text). Reads the live state file the runner writes; nothing is computed here."""
     url = urlparse(raw_path)
-    if url.path not in ("/api/trade-readiness", "/api/decision-history"):
+    if url.path == "/api/history":
+        rows = history_tool.saved_rows(history_dir or history_tool.HISTORY_DIR)
+        return 200, json.dumps({"kind": "ANALYSIS_HISTORY", "days": rows, "totals": outcome.totals(rows)})
+    if url.path not in ("/api/trade-readiness", "/api/decision-history", "/api/analysis/today"):
         return 404, json.dumps({"error": "unknown endpoint"})
     st = load_live_state(live_state or DEFAULT_LIVE_STATE)
     if st is None:
         return 404, json.dumps({"error": "no live session is writing the state file"})
     d = st.get("last_decision") or {}
+    if url.path == "/api/analysis/today":
+        now = now or datetime.datetime.now(datetime.timezone.utc)
+        if st.get("mode", "LIVE") != "LIVE" and st.get("updated_at"):     # a replay runs on its own clock
+            now = datetime.datetime.fromisoformat(st["updated_at"])
+        analysis = daily.structured(st.get("advice"), now)
+        if analysis is None:
+            return 404, json.dumps({"error": "no advice has been recorded in this session"})
+        return 200, json.dumps({"kind": "DAILY_ANALYSIS", "day": st.get("day"), "updated_at": st.get("updated_at"),
+                                "analysis": analysis})
     if url.path == "/api/decision-history":
         return 200, json.dumps({"day": st.get("day"), "decision_history": st.get("decision_history") or []})
     return 200, json.dumps({"kind": "TRADE_READINESS", "paper": True, "day": st.get("day"), "updated_at": st.get("updated_at"),
@@ -201,27 +264,35 @@ def make_handler(folder, live_state=None):
         server_version = "PaperDashboard"
 
         def do_GET(self):
+            if not os.environ.get("DASHBOARD_PASSWORD") and not _local_host(self.headers.get("Host")):
+                self.send_response(403)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
             if not _authorized(self.headers.get("Authorization")):
                 self.send_response(401)
                 self.send_header("WWW-Authenticate", 'Basic realm="paper dashboard"')
                 self.send_header("Content-Length", "0")
                 self.end_headers()
                 return
-            ctype = "text/html; charset=utf-8"
+            api = self.path.startswith("/api/")
+            ctype = "application/json; charset=utf-8" if api else "text/html; charset=utf-8"
             try:
-                if self.path.startswith("/api/"):
-                    status, text = api_route(self.path, live_state)
-                    ctype = "application/json; charset=utf-8"
+                if api:
+                    status, text = api_route(self.path, live_state, _history_dir(folder))
                 else:
                     status, text = route(folder, self.path, live_state)
             except Exception as e:                      # never crash the page on one bad journal
-                status, text = 500, page("Error", "<h1>Could not build this page</h1><pre>%s</pre>" % esc(e))
-                ctype = "text/html; charset=utf-8"
+                if api:
+                    status, text = 500, json.dumps({"error": "could not build this answer: %s" % e})
+                else:
+                    status, text = 500, page("Error", "<h1>Could not build this page</h1><pre>%s</pre>" % esc(e))
             data = text.encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(data)))
-            self.send_header("Cache-Control", "no-store")
+            for name, value in SECURITY_HEADERS:
+                self.send_header(name, value)
             self.end_headers()
             self.wfile.write(data)
 

@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "kind": "PROFILE",
+  "description": "The adaptive rules, offering only bull put spreads, bear call spreads and iron condors (or no trade).",
+  "extends": "adaptive",
+  "allowed_strategies": ["DIRECTIONAL_CREDIT_SPREAD", "IRON_CONDOR"],
+  "advice_short_strikes_outside_range": true,
+  "paper_short_strikes_outside_range": false,
+  "advice_direction_must_agree": true
+}

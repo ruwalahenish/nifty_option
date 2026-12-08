@@ -111,7 +111,10 @@ tbody tr:hover td,tr:hover>td{background:var(--surface2)}tr.atm td{font-weight:7
 .tag{font-size:10px;border:1px solid var(--accent);color:var(--accent);border-radius:8px;padding:0 5px;margin-left:4px}
 .hist td{font-size:13px}.hist .why{max-width:330px;color:var(--mute)}.hist .sub{display:block;color:var(--mute);font-size:12px}
 pre{white-space:pre-wrap;background:var(--surface2);border:1px solid var(--line);border-radius:10px;padding:10px;font-size:12px;margin:8px 0;overflow-x:auto}
-svg{width:100%;height:auto;display:block}.stat b{display:block;font-size:20px}.stat span{color:var(--mute);font-size:12px}
+svg{width:100%;height:auto;display:block}.rc .tip{opacity:0;pointer-events:none}.rc g:hover .tip{opacity:1}
+.calc{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(170px,100%),1fr));gap:10px}.calc label{font-size:12px;color:var(--mute);display:block}
+.calc input{width:100%;font:inherit;padding:6px 8px;border:1px solid var(--line);border-radius:8px;background:var(--surface);color:var(--ink)}
+button{font:inherit;font-weight:700;padding:8px 16px;margin-top:12px;border:0;border-radius:8px;background:var(--accent);color:var(--surface);cursor:pointer}.stat b{display:block;font-size:20px}.stat span{color:var(--mute);font-size:12px}
 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px}.grid .card{margin:0}.big{font-size:26px}
 .stat b span{font-size:inherit;color:inherit}.stat b .pos{color:var(--good)}.stat b .neg{color:var(--bad)}
 .legend{display:flex;flex-wrap:wrap;gap:8px 16px;margin-top:10px}.legend span{font-size:12px;color:var(--mute)}.legend .pill{height:20px;font-size:10px;margin-right:6px}

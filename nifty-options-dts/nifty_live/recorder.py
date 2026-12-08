@@ -1,6 +1,6 @@
 """Record NIFTY option-chain snapshots and index candles to files, then convert them into a scenario file.
 
-    python -m nifty_live.recorder                     # during market hours: poll until 15:30 IST, then build the file
+    python -m nifty_live.recorder                     # during market hours: poll until 15:40 IST, then build the file
     python -m nifty_live.recorder --once --out-dir probe_out   # one snapshot, for a connectivity check
 
 It records and nothing else: no approval, no paper entry, nothing is sent anywhere. The output feeds the existing
@@ -19,13 +19,16 @@ PROJECT = os.path.dirname(HERE)
 if PROJECT not in sys.path:
     sys.path.insert(0, PROJECT)
 
+from nifty_live import context_recorder           # noqa: E402
+from nifty_live import freshness as freshness_mod   # noqa: E402
 from nifty_live import upstox_reader as ur        # noqa: E402
 from tools import csv_to_scenario                 # noqa: E402
 
 IST = dt.timezone(dt.timedelta(hours=5, minutes=30))
-OPEN, CLOSE = dt.time(9, 15), dt.time(15, 30)
+OPEN, CLOSE = dt.time(9, 15), dt.time(15, 40)   # equity derivatives close at 15:40 since 3 Aug 2026
 MIN_POLL_SECONDS = 15                              # the quote-staleness limit is 60 s; stay well inside it
-CHAIN_FIELDS = csv_to_scenario.CHAIN_COLUMNS
+STALE_SECONDS = 60                                 # only for dating quotes in a plain recording
+CHAIN_FIELDS = csv_to_scenario.CHAIN_COLUMNS + csv_to_scenario.CHAIN_EXTRA_COLUMNS
 CANDLE_FIELDS = csv_to_scenario.CANDLE_COLUMNS
 
 
@@ -70,10 +73,17 @@ def resolve_expiry(token, expiry, transport=None, today=None, min_days=None):
     raise ur.UpstoxReadError("no option chain with quotes was found for %r" % expiry)
 
 
-def record_snapshot(token, out_dir, t, expiry, window, transport=None, sink=None):
+def _existing_header(path):
+    with open(path, "r", encoding="utf-8", newline="") as fh:
+        return next(csv.reader(fh), None)
+
+
+def record_snapshot(token, out_dir, t, expiry, window, transport=None, sink=None, freshness=None, exchange_time=None):
     """Append one chain snapshot (strikes within +-window points of spot) to chain.csv. Returns the row count.
     `sink(stamp, spot, rows)`, when given, also receives the rows that were written (the live session keeps them in
-    memory instead of re-reading a file that grows all day)."""
+    memory instead of re-reading a file that grows all day).
+    `freshness` (nifty_live.freshness.FeedFreshness), when given, dates each quote by when the feed last changed (and by
+    the exchange's own clock, `exchange_time`) instead of by when this computer asked, so frozen data looks stale."""
     spot, rows = ur.get_option_chain(token, expiry, transport=transport)
     lo, hi = float(spot) - window, float(spot) + window
     keep = [r for r in rows if lo <= r["strike"] <= hi]
@@ -83,12 +93,16 @@ def record_snapshot(token, out_dir, t, expiry, window, transport=None, sink=None
     path = os.path.join(out_dir, "chain.csv")
     new = not os.path.exists(path)
     stamp = t.replace(microsecond=0).isoformat()
+    quoted = stamp if freshness is None else freshness.quoted_at(t, spot, keep, exchange_time).replace(microsecond=0).isoformat()
+    keep = [dict(r, timestamp=quoted) for r in keep]
+    # a file started by an older version keeps its own columns, so the rows stay aligned
+    fields = CHAIN_FIELDS if new else (_existing_header(path) or CHAIN_FIELDS)
     with open(path, "a", encoding="utf-8", newline="") as fh:
-        w = csv.DictWriter(fh, fieldnames=CHAIN_FIELDS, lineterminator="\n")
+        w = csv.DictWriter(fh, fieldnames=fields, lineterminator="\n", extrasaction="ignore")
         if new:
             w.writeheader()
         for r in keep:
-            w.writerow(dict(r, snapshot_time=stamp, spot=spot, timestamp=stamp))
+            w.writerow(dict(r, snapshot_time=stamp, spot=spot))
     if sink is not None:
         sink(stamp, spot, keep)
     return len(keep)
@@ -108,7 +122,10 @@ def write_candles(token, out_dir, t, transport=None, interval=5):
 
 def build_scenario(out_dir, day, scenario_path):
     doc = csv_to_scenario.build(day, "nifty_%s" % day, os.path.join(out_dir, "candles.csv"),
-                                os.path.join(out_dir, "chain.csv"))
+                                os.path.join(out_dir, "chain.csv"), context_path=os.path.join(out_dir, "context.csv"),
+                                daily_path=os.path.join(out_dir, "daily.csv"),
+                                future_path=os.path.join(out_dir, "future_candles.csv"),
+                                premarket_path=os.path.join(out_dir, "premarket.json"))
     os.makedirs(os.path.dirname(os.path.abspath(scenario_path)), exist_ok=True)
     with open(scenario_path, "w", encoding="utf-8", newline="\n") as fh:
         json.dump(doc, fh, indent=1, sort_keys=True)
@@ -136,7 +153,7 @@ def main(argv=None):
     out_dir = a.out_dir or os.path.join(PROJECT, "data", "recordings", day)
     interval = max(a.interval, MIN_POLL_SECONDS)
     if not a.once and not in_session(t):
-        sys.exit("The market is closed (%s IST). Start this between 09:15 and 15:30 on a trading day, or use --once "
+        sys.exit("The market is closed (%s IST). Start this between 09:15 and 15:40 on a trading day, or use --once "
                  "for a connectivity check." % t.strftime("%a %H:%M"))
     try:
         expiry = resolve_expiry(token, a.expiry)
@@ -144,12 +161,19 @@ def main(argv=None):
         sys.exit("could not choose an expiry: %s" % e)
     print("PAPER project: read-only recording of expiry %s to %s. Nothing is sent or traded. Ctrl+C stops and builds "
           "the file." % (expiry, out_dir))
-    taken, failures = 0, 0
+    context = context_recorder.ContextRecorder(token, out_dir, t.date())
+    context.start()
+    fresh = freshness_mod.FeedFreshness(STALE_SECONDS)
+    taken, failures, last_problem = 0, 0, None
     try:
         while True:
             t = now_ist()
+            exchange_time = context.poll(t)
+            if context.problem != last_problem:
+                last_problem = context.problem
+                print("%s context data: %s" % (t.strftime("%H:%M:%S"), last_problem or "ok again"))
             try:
-                n = record_snapshot(token, out_dir, t, expiry, a.window)
+                n = record_snapshot(token, out_dir, t, expiry, a.window, freshness=fresh, exchange_time=exchange_time)
                 taken, failures = taken + 1, 0
                 print("%s snapshot %d: %d quotes" % (t.strftime("%H:%M:%S"), taken, n))
             except ur.UpstoxReadError as e:

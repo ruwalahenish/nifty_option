@@ -2,6 +2,7 @@
   "account_capital_inr": 250000,
   "risk_per_trade_pct": 1.0,
   "max_daily_loss_pct": 2.0,
+  "max_weekly_loss_pct": 3.0,
   "max_lots": 1,
   "max_trades_per_day": 2,
   "risk_basis": "net_debit_plus_costs_plus_slippage",

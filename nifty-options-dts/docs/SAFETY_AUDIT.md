@@ -61,6 +61,10 @@ refused before anything runs.
   across different days, which is correct because they are daily.
 - **R4. Fixture results prove logic, not profitability.**
 
+## Later check
+
+A second security check was made on 2026-12-08 after the advisory work: [TEST_REPORT.md](TEST_REPORT.md).
+
 ## Checks run for this audit
 
 - Full suite, four time zones; fixture regeneration check; upstream hash check (see `docs/VERIFICATION_LOG.md`).

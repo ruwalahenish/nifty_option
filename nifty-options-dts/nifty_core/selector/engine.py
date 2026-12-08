@@ -45,6 +45,8 @@ from ..regime import engine as regime_engine
 from ..strategy import engine as strategy_engine
 from ..strategy.structure_candidate import StructureCandidate
 from . import analysis as A
+from ..context import market as context_mod
+from ..ranges import engine as ranges
 from . import structures as S
 
 TRADE, NO_TRADE = "TRADE", "NO_TRADE"
@@ -65,10 +67,12 @@ Cond = namedtuple("Cond", "name passed detail required weight")
 Proposal = namedtuple("Proposal", "kind direction structure legs quality friction_pct defined_risk_inr risk_parts "
                                   "max_profit_inr max_loss_inr reward_to_risk breakevens considered candidate",
                       defaults=(None,))
-Evaluation = namedtuple("Evaluation", "strategy eligible confidence conditions proposal blockers")
+# cheapest_risk_inr: the smallest worst case among structures that failed nothing but (possibly) the risk limit
+Evaluation = namedtuple("Evaluation", "strategy eligible confidence conditions proposal blockers cheapest_risk_inr",
+                        defaults=(None,))
 Selection = namedtuple("Selection", (
     "outcome as_of analysis selected confidence confidence_label why trigger setup exit_rules evaluations reasons "
-    "regime_label thresholds_fingerprint note candidate narratives"), defaults=(None, None))
+    "regime_label thresholds_fingerprint note candidate narratives expected_range"), defaults=(None, None, None))
 
 
 # ---------------------------------------------------------------- helpers
@@ -143,8 +147,9 @@ def _friction(structure_legs, chain, credit_or_debit):
     return sum(spreads, Decimal(0)) / abs(credit_or_debit) * 100
 
 
-def _credit_proposal(c, kind, contracts_sides, offset_steps, width, considered):
-    """Try to build one credit structure; append (description, rejections) to `considered`; return a Proposal or None."""
+def _credit_proposal(c, kind, contracts_sides, offset_steps, width, considered, risks=None):
+    """Try to build one credit structure; append (description, rejections) to `considered`; return a Proposal or None.
+    `risks` receives the worst case of every structure that fails nothing but (possibly) the per-trade risk limit."""
     desc = "%s %s width %s" % (KIND_TITLES[kind], "/".join("%s%s" % (k.strike, k.option_type) for k, _ in contracts_sides), width)
     rej = []
     for contract, _side in contracts_sides:
@@ -172,6 +177,8 @@ def _credit_proposal(c, kind, contracts_sides, offset_steps, width, considered):
         if total > c.cfg.risk_per_trade_inr:
             rej.append(Reason("OVER_RISK_LIMIT", "worst case INR %s (loss + costs + slippage) is above the INR %s per-trade "
                               "limit" % (total, c.cfg.risk_per_trade_inr)))
+        if risks is not None and all(r.code == "OVER_RISK_LIMIT" for r in rej):
+            risks.append(total)
         if not rej:
             proposal = Proposal(kind, None, structure, structure.legs, ratio, _friction(structure.legs, c.chain,
                                 structure.net_credit_points), total, parts, structure.gross_max_profit_inr,
@@ -187,6 +194,12 @@ def _no_structure_blocker(c, text):
     if c.chain_problem:
         return [_cond("option chain usable" if c.blocked_by == "chain" else "trading permitted now", False, c.chain_problem)]
     return [_cond("tradable structure", False, text)]
+
+
+def _range_text(c):
+    if c.min_short_points is None:
+        return ""
+    return "with short strikes at least %s points from spot (the expected one-day move), " % _p(c.min_short_points)
 
 
 def _best(proposals):
@@ -296,7 +309,7 @@ def _eval_credit(c):
               "%s %s" % ("support" if bull else "resistance", _p(level) if level else "none found"), False, 10),
         _cond("volatility calm", a.recent_stdev_pct <= a.stdev_pct, "recent stdev %.3f%% <= day %.3f%%" % (a.recent_stdev_pct, a.stdev_pct), False, 10),
     ]
-    proposal, considered = None, []
+    proposal, considered, risks = None, [], []
     if c.chain_problem is None and all(x.passed for x in conds if x.required):
         interval = c.interval
         d = p.credit_short_distance_pct / 100
@@ -305,11 +318,15 @@ def _eval_credit(c):
             limit = a.spot * (1 - d)
             if a.support is not None:
                 limit = min(limit, a.support * (1 - buf))
+            if c.min_short_points is not None:
+                limit = min(limit, c.chain.spot - c.min_short_points)
             base = _floor_strike(limit, interval)
         else:
             limit = a.spot * (1 + d)
             if a.resistance is not None:
                 limit = max(limit, a.resistance * (1 + buf))
+            if c.min_short_points is not None:
+                limit = max(limit, c.chain.spot + c.min_short_points)
             base = _ceil_strike(limit, interval)
         found = []
         for step in (0, 1, 2):
@@ -323,13 +340,13 @@ def _eval_credit(c):
                     long_k = short_k + width
                 sc = OptionContract("NIFTY", c.expiry, short_k, opt)
                 lc = OptionContract("NIFTY", c.expiry, long_k, opt)
-                pr = _credit_proposal(c, kind, [(sc, SELL), (lc, BUY)], step, width, considered)
+                pr = _credit_proposal(c, kind, [(sc, SELL), (lc, BUY)], step, width, considered, risks)
                 if pr is not None:
                     found.append(pr._replace(direction="BULL" if bull else "BEAR"))
         proposal = _best(found)
     blockers = [x for x in conds if x.required and not x.passed]
     if proposal is None and not blockers:
-        blockers = _no_structure_blocker(c, "no credit spread passed (short strike beyond the level, liquidity, "
+        blockers = _no_structure_blocker(c, _range_text(c) + "no credit spread passed (short strike beyond the level, liquidity, "
                                             "credit >= %s of width, risk limit): %s" % (_pct(p.min_credit_to_width_spread * 100), _summarise_rejections(considered)))
     if proposal is not None:
         sh = proposal.structure.legs[0]
@@ -340,7 +357,7 @@ def _eval_credit(c):
                         "credit is %s of the width" % _pct(proposal.quality * 100), False, 15),
                   _cond("tight option spreads", proposal.friction_pct <= 15, "entry friction %.1f%% of the credit" % proposal.friction_pct, False, 5)]
     eligible, conf = _confidence(conds, proposal is not None)
-    return Evaluation(CREDIT, eligible, conf, tuple(conds), proposal, tuple(blockers))
+    return Evaluation(CREDIT, eligible, conf, tuple(conds), proposal, tuple(blockers), min(risks) if risks else None)
 
 
 def _eval_condor(c):
@@ -363,12 +380,16 @@ def _eval_condor(c):
         _cond("very low efficiency", a.efficiency <= p.range_efficiency_max / 2, "efficiency %.2f" % a.efficiency, False, 10),
         _cond("centred", abs(a.range_position - Decimal("0.5")) <= Decimal("0.15"), "range position %.0f%%" % (a.range_position * 100), False, 10),
     ]
-    proposal, considered = None, []
+    proposal, considered, risks = None, [], []
     if c.chain_problem is None and all(x.passed for x in conds if x.required):
         interval = c.interval
         d, buf = p.condor_short_distance_pct / 100, p.level_buffer_pct / 100
-        call_base = _ceil_strike(max(a.spot * (1 + d), a.day_high * (1 + buf)), interval)
-        put_base = _floor_strike(min(a.spot * (1 - d), a.day_low * (1 - buf)), interval)
+        high_limit, low_limit = max(a.spot * (1 + d), a.day_high * (1 + buf)), min(a.spot * (1 - d), a.day_low * (1 - buf))
+        if c.min_short_points is not None:
+            high_limit = max(high_limit, c.chain.spot + c.min_short_points)
+            low_limit = min(low_limit, c.chain.spot - c.min_short_points)
+        call_base = _ceil_strike(high_limit, interval)
+        put_base = _floor_strike(low_limit, interval)
         found = []
         for step in (0, 1):
             for width in p.condor_width_options:
@@ -376,18 +397,18 @@ def _eval_condor(c):
                 sc_k, sp_k = call_base + step * interval, put_base - step * interval
                 legs = [(OptionContract("NIFTY", c.expiry, sc_k, "CE"), SELL), (OptionContract("NIFTY", c.expiry, sc_k + width, "CE"), BUY),
                         (OptionContract("NIFTY", c.expiry, sp_k, "PE"), SELL), (OptionContract("NIFTY", c.expiry, sp_k - width, "PE"), BUY)]
-                found.append(_credit_proposal(c, S.KIND_IRON_CONDOR, legs, step, width, considered))
+                found.append(_credit_proposal(c, S.KIND_IRON_CONDOR, legs, step, width, considered, risks))
         proposal = _best([x for x in found if x])
     blockers = [x for x in conds if x.required and not x.passed]
     if proposal is None and not blockers:
-        blockers = _no_structure_blocker(c, "no iron condor passed (short strikes outside the day's range, liquidity, "
+        blockers = _no_structure_blocker(c, _range_text(c) + "no iron condor passed (short strikes outside the day's range, liquidity, "
                                             "credit >= %s of width, risk limit): %s" % (_pct(p.min_credit_to_width_condor * 100), _summarise_rejections(considered)))
     if proposal is not None:
         conds += [_cond("credit well above the floor", proposal.quality >= p.min_credit_to_width_condor * Decimal("1.5"),
                         "credit is %s of the width" % _pct(proposal.quality * 100), False, 10),
                   _cond("tight option spreads", proposal.friction_pct <= 15, "entry friction %.1f%% of the credit" % proposal.friction_pct, False, 10)]
     eligible, conf = _confidence(conds, proposal is not None)
-    return Evaluation(CONDOR, eligible, conf, tuple(conds), proposal, tuple(blockers))
+    return Evaluation(CONDOR, eligible, conf, tuple(conds), proposal, tuple(blockers), min(risks) if risks else None)
 
 
 def _eval_fly(c):
@@ -618,7 +639,7 @@ def _no_trade(as_of, analysis, reasons, regime, p, evaluations=()):
                      regime.label if regime is not None else None, p.fingerprint, NOTE)
 
 
-def select(regime, candles, chain, events, as_of, ctx, p, position_open=False, kill_dir=None):
+def select(regime, candles, chain, events, as_of, ctx, p, position_open=False, kill_dir=None, expected=None):
     """Pure decision from already-fetched inputs. `regime` is the regime engine's result at as_of (used for its data gates
     and abnormal-volatility brake; the market description itself comes from `candles`)."""
     as_of = to_ist(as_of)
@@ -662,6 +683,13 @@ def select(regime, candles, chain, events, as_of, ctx, p, position_open=False, k
             listed = ", ".join(str(e) for e in chain.expiries()) or "none"
             chain_gate.append(Reason("NO_ELIGIBLE_EXPIRY", "no listed expiry is at least %d days away (listed: %s)" % (
                 ctx.strategy_params.min_days_to_expiry, listed)))
+    min_short = None
+    if getattr(ctx, "short_outside_range", None):
+        min_short = ranges.base_points(expected)
+        if min_short is None and not gate and not chain_gate:
+            chain_gate.append(Reason("EXPECTED_RANGE_UNAVAILABLE", "short strikes must lie outside the expected range, "
+                                     "which cannot be computed: %s" % "; ".join((expected or {}).get("problems") or
+                                                                               ["no market context"])))
     blocked = gate or chain_gate
     try:
         interval = Decimal(str(ctx.specs.strike_interval(day, ctx.data_mode).value))
@@ -675,9 +703,11 @@ def select(regime, candles, chain, events, as_of, ctx, p, position_open=False, k
              specs=ctx.specs, calendar=calendar, data_mode=ctx.data_mode, strategy_params=ctx.strategy_params,
              regime_params=ctx.regime_params, cost_engine=ctx.cost_engine,
              expiry=eligible_exp[0] if eligible_exp else None, interval=interval,
-             chain_problem=("; ".join(r.text for r in blocked) if blocked else None),
+             chain_problem=("; ".join(r.text for r in blocked) if blocked else None), min_short_points=min_short,
              blocked_by=("gate" if gate else "chain"))
-    evals = (_eval_debit(c), _eval_credit(c), _eval_condor(c), _eval_fly(c)) if analysis is not None else ()
+    allowed = getattr(ctx, "allowed_strategies", None)       # a profile may offer only some of the strategies
+    evaluators = ((DEBIT, _eval_debit), (CREDIT, _eval_credit), (CONDOR, _eval_condor), (FLY, _eval_fly))
+    evals = tuple(f(c) for kind, f in evaluators if allowed is None or kind in allowed) if analysis is not None else ()
     if gate:
         return _no_trade(as_of, analysis, gate, regime, p, evals)
     if chain_gate:
@@ -717,7 +747,10 @@ def select_at(provider, ctx, p, as_of, position_open=False, kill_dir=None, data_
     except DataNotAvailable:
         chain = None
     events = provider.get_event_calendar(as_of.date())
-    return select(regime, candles, chain, events, as_of, ctx, p, position_open, kill_dir)
+    context = getattr(getattr(provider, "scenario", None), "context", context_mod.EMPTY)
+    expected = ranges.build(context, chain, as_of, ctx.calendar, ctx.strategy_params.min_days_to_expiry)
+    chosen = select(regime, candles, chain, events, as_of, ctx, p, position_open, kill_dir, expected)
+    return chosen._replace(expected_range=expected)
 
 
 def recheck(previous, current, p):

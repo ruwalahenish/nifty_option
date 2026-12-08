@@ -50,6 +50,13 @@ Equal to the limit passes; one paisa above blocks. There is no stop-loss input a
 | `CANDIDATE_ALREADY_USED` | the exact candidate (SHA-256) was already approved today: no splitting or repeating |
 | `RECOVERY_TRADE_NOT_INDEPENDENT`, `RECOVERY_SIZE_INCREASE` | after a loss, the new candidate must be decided strictly after the loss closed, and lots may not increase |
 
+## Weekly limit (optional)
+
+`max_weekly_loss_pct` in the config adds `WEEKLY_LOSS_LIMIT_REACHED` and `WEEKLY_RISK_CAPACITY_EXCEEDED`. The week's loss is
+the net loss of each earlier day this week (a profitable day does not offset a losing one) plus today's realised loss. The
+live runner reads the earlier days from `live_YYYY-MM-DD.jsonl` in its journal folder; `run-day` replays start the week at
+zero. A config without the key has no weekly limit.
+
 ## How the limits interact
 
 - The binding per-trade limit is on **total defined risk**, not on the net debit: costs and slippage (about 7 to 8 percent on top of the debit at default settings) can push a debit under 2,500 over the limit.

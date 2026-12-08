@@ -16,15 +16,17 @@ KNOWN_KEYS = (
     "account_capital_inr", "risk_per_trade_pct", "max_daily_loss_pct", "max_lots",
     "max_trades_per_day", "risk_basis", "slippage_points_per_leg", "entry_window_start_ist",
     "entry_window_end_ist", "flat_by_ist", "allow_averaging", "allow_overnight", "data_mode",
-    "data_stale_after_seconds", "paper",
+    "data_stale_after_seconds", "paper", "max_weekly_loss_pct",
 )
+# Keys a config may leave out (older config files stay valid). Left out means: that limit is not applied.
+OPTIONAL_KEYS = ("max_weekly_loss_pct",)
 
 # Which kind of setting each key is. This file holds OUR choices only. Exchange facts (lot size,
 # expiry rules, tick, strike interval, session hours) live in config/contracts/, and cost rules in
 # config/costs/. A test fails if an exchange or cost fact appears here.
 KEY_GROUPS = {
     "account_and_risk": ("account_capital_inr", "risk_per_trade_pct", "max_daily_loss_pct", "max_lots",
-                         "max_trades_per_day", "risk_basis"),
+                         "max_trades_per_day", "risk_basis", "max_weekly_loss_pct"),
     "strategy_assumptions": ("entry_window_start_ist", "entry_window_end_ist", "flat_by_ist",
                              "allow_averaging", "allow_overnight"),
     "cost_assumptions": ("slippage_points_per_leg",),
@@ -43,7 +45,7 @@ DATA_MODES = ("fixture", "real_readonly")
 # nifty_core.market.calendar_nse.check_config_fits_session to check a specific date.
 HHMM_SESSION_CLOSE = (15, 40)
 
-Config = namedtuple("Config", KNOWN_KEYS + ("risk_per_trade_inr", "max_daily_loss_inr"))
+Config = namedtuple("Config", KNOWN_KEYS + ("risk_per_trade_inr", "max_daily_loss_inr", "max_weekly_loss_inr"))
 
 DEFAULT_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                             "config", "config.example.json")
@@ -87,7 +89,7 @@ def validate(raw, env=None):
     unknown = sorted(set(raw) - set(KNOWN_KEYS))
     if unknown:
         raise ConfigError("unknown config keys: %s" % ", ".join(unknown))
-    missing = sorted(set(KNOWN_KEYS) - set(raw))
+    missing = sorted(set(KNOWN_KEYS) - set(raw) - set(OPTIONAL_KEYS))
     if missing:
         raise ConfigError("missing config keys: %s" % ", ".join(missing))
 
@@ -128,6 +130,13 @@ def validate(raw, env=None):
     values["slippage_points_per_leg"] = slip
     values["risk_per_trade_inr"] = capital * risk_pct / Decimal(100)
     values["max_daily_loss_inr"] = capital * daily_pct / Decimal(100)
+    values["max_weekly_loss_pct"] = values["max_weekly_loss_inr"] = None
+    if raw.get("max_weekly_loss_pct") is not None:
+        weekly_pct = _positive_decimal(raw["max_weekly_loss_pct"], "max_weekly_loss_pct")
+        if weekly_pct > 100 or weekly_pct < daily_pct:
+            raise ConfigError("max_weekly_loss_pct must be between max_daily_loss_pct and 100")
+        values["max_weekly_loss_pct"] = weekly_pct
+        values["max_weekly_loss_inr"] = capital * weekly_pct / Decimal(100)
     return Config(**values)
 
 

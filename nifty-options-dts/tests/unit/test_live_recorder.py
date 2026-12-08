@@ -133,6 +133,7 @@ class RecorderTests(NoNetworkTestCase):
 
     def test_session_window(self):
         self.assertTrue(recorder.in_session(dt.datetime(2026, 11, 5, 10, 0, tzinfo=IST)))      # Thursday
+        self.assertTrue(recorder.in_session(dt.datetime(2026, 11, 5, 15, 35, tzinfo=IST)))     # close is 15:40
         self.assertFalse(recorder.in_session(dt.datetime(2026, 11, 5, 16, 0, tzinfo=IST)))
         self.assertFalse(recorder.in_session(dt.datetime(2026, 11, 7, 10, 0, tzinfo=IST)))     # Saturday
 

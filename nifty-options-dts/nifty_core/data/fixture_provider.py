@@ -8,6 +8,7 @@ import datetime
 import json
 from decimal import Decimal
 
+from ..context import market as context_mod
 from ..errors import DataNotAvailable, DataValidationError
 from ..market.ist import FixedClock, to_ist
 from . import validation
@@ -50,10 +51,12 @@ def _no_lot_size(node, path="scenario"):
 class Scenario(object):
     """A parsed, validated scenario."""
 
-    def __init__(self, name, day, underlying, interval_minutes, data_label, candles, chains, events, meta):
+    def __init__(self, name, day, underlying, interval_minutes, data_label, candles, chains, events, meta,
+                 context=context_mod.EMPTY):
         self.name, self.day, self.underlying = name, day, underlying
         self.interval_minutes, self.data_label = interval_minutes, data_label
         self.candles, self.chains, self.events, self.meta = tuple(candles), tuple(chains), tuple(events), meta
+        self.context = context                      # VIX, future and daily history; EMPTY when the file has none
 
 
 def parse_scenario(doc, specs, calendar, data_mode="fixture"):
@@ -93,7 +96,7 @@ def parse_scenario(doc, specs, calendar, data_mode="fixture"):
             contract = OptionContract(underlying, _date(q.get("expiry"), "quote.expiry"), q.get("strike"), q.get("type"))
             quotes.append(OptionQuote(contract, _ts(q.get("timestamp"), "quote[%d].timestamp" % j), q.get("bid"),
                                       q.get("ask"), q.get("ltp"), q.get("bid_qty"), q.get("ask_qty"),
-                                      q.get("volume"), q.get("open_interest")))
+                                      q.get("volume"), q.get("open_interest"), q.get("iv"), q.get("previous_oi")))
         chain = OptionChain(underlying, snap, ch.get("spot"), quotes, label, doc.get("scenario", ""))
         if last_snap is not None and snap <= last_snap:
             raise DataValidationError("CHAIN_ORDER", "chain snapshots must be in increasing time order")
@@ -104,7 +107,7 @@ def parse_scenario(doc, specs, calendar, data_mode="fixture"):
     events = [make_event(_ts(e["when"], "event.when") if "T" in e["when"] else _date(e["when"], "event.when"),
                          e.get("name"), e.get("impact"), label) for e in doc.get("events", [])]
     return Scenario(doc.get("scenario", ""), day, underlying, interval, label, candles, chains, events,
-                    doc.get("metadata", {}))
+                    doc.get("metadata", {}), context_mod.parse(doc.get("context"), day))
 
 
 def load_scenario_file(path, specs, calendar, data_mode="fixture"):

@@ -69,9 +69,9 @@ class ProfileTests(NoNetworkTestCase):
         for profile in ("intraday", "human", "default", None):
             self.assertIsNone(pipeline.load_context(big_cfg(), "fixture", profile).selector_params, profile)
 
-    def test_the_live_runner_defaults_to_the_adaptive_profile(self):
+    def test_the_live_runner_defaults_to_the_advisory_profile(self):
         from nifty_live import live_run
-        self.assertEqual(live_run.build_parser().parse_args([]).profile, "adaptive")
+        self.assertEqual(live_run.build_parser().parse_args([]).profile, "advisory")
 
     def test_the_confirmation_count_is_validated(self):
         for bad in (0, 6, True, -1):

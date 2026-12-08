@@ -7,7 +7,218 @@ approve or change anything. Not financial advice.
 as a paper trade without asking you, and exits are automatic. Use `--entry-mode manual` to make every entry wait for your
 "yes" (described below). The main `nifty_core.cli` tools still have no automatic approval and no flag for one.
 
-## Start it (market hours, Mon-Fri 09:15-15:30 IST)
+## Two books: advice and the paper shadow book
+
+| | Advice card | Paper shadow book |
+|---|---|---|
+| Answers | would I trade this with my money? | what happens if the rules are followed often enough to learn from? |
+| Limits from | `my_advice_config.json` (`--advice-config`, `none` to hide) | `--config`, for example `my_real_config.json` |
+| Shipped risk per trade / daily / weekly | INR 1,000 / 1,500 / 3,000 | INR 2,500 / 5,000 / 7,500 |
+| Enters anything | never | simulated paper fills only |
+
+The advice is TRADE, WAIT or NO TRADE. When nothing fits, it says how much risk the cheapest qualifying structure needed;
+the limit is never raised to make a trade fit. Prices are executable ones (sell at the bid, buy at the ask) and are marked
+expired after `data_stale_after_seconds` (60 s). The daily loss, weekly loss, trade count and one-lot limits are applied to
+the advice book as if its trades were yours. It does not know about trades you place yourself, so it cannot apply your own
+losses. The shadow book's weekly loss is read from this week's `live_*.jsonl` journals.
+
+Broker margin is not modelled. Check your broker's margin calculator before acting on anything.
+
+## Expected range
+
+Three estimates are shown side by side and never averaged. They are sizes of ordinary movement either side of spot, not a
+forecast of direction and not a probability.
+
+| Estimate | One-day figure |
+|---|---|
+| India VIX | spot x VIX/100 x sqrt(1/252) |
+| At-the-money straddle | call plus put mid price, divided by sqrt(sessions to expiry, today included). The division is an assumption |
+| 14-day ATR | Wilder's average true range of past daily candles. A high-to-low figure |
+
+| Range | Points either side of spot |
+|---|---|
+| Base | the VIX figure |
+| Conservative | the smaller of base and ATR14/2 |
+| Wide | the larger of 2 x base and ATR14 |
+
+An estimate with a missing or old input shows as not available, with the reason. VIX and the future must be at most 300 s
+old, and the daily candles must end on the previous session.
+
+**Short strikes outside the range.** In the `advisory` profile the **advice** only offers a structure whose short strikes
+are at least the base figure from spot; without a current VIX it says NO TRADE. The **paper book** does not apply the rule;
+each of its decisions records `short_strikes_outside_range`, so the rule can be judged on results. Both are settings in
+`config/profiles/advisory/profile.json`.
+
+What it costs, on very little data (price, liquidity and risk rules only, market conditions ignored):
+
+| Recorded data | Credit spreads | Iron condor, worst case of the cheapest |
+|---|---|---|
+| 5 and 6 November 2026, 2 to 4 days to expiry | outside the range: none passed in 92 checks | INR 2,039 to 2,481 (inside: 1,202 to 1,650) |
+| 8 December 2026 at 12:00, 7 days to expiry | bull put none, bear call from INR 2,248 | about INR 1,750 (inside: about 1,140) |
+
+## Option chain analysis
+
+The "Option chain analysis" section describes the expiry in play. It blocks and selects nothing: the entry rules are unchanged
+by it, and each journaled advice keeps a short summary (put-call ratios, zones, at-the-money IV).
+
+| Figure | How it is worked out |
+|---|---|
+| Resistance zones | the two strikes at or above spot with the most call open interest |
+| Support zones | the two strikes at or below spot with the most put open interest |
+| OI added, unwound | against the previous day's close, as the data service reports it |
+| IV change | against the first snapshot of today at or after 09:20; if you start the runner later, since it started (the time is shown) |
+| Put-call ratio | put divided by call, once for open interest and once for volume |
+| Implied forward | at-the-money strike plus call mid minus put mid |
+| `*` beside a bid / ask | the quote fails the selector's own spread, volume, open-interest or quoted-size limit |
+
+- Open interest does not say who bought and who sold. It is not evidence of direction on its own.
+- A price beyond the largest wall is called a *possible* breakout or breakdown only if open interest there is falling.
+- Totals and zones cover only the recorded strikes (about 1,000 points either side). When the largest wall sits on the last
+  of them, the page says there may be more beyond it.
+- Call and put IV at one strike can differ because the service's pricing basis differs from the market's forward. On
+  8 December 2026 at 12:16 it showed 15.50 and 12.65 at 26050; priced off the implied forward both were about 13.9.
+
+## Market direction
+
+Five levels: strong bullish, bullish, neutral, bearish, strong bearish, or unavailable when less than half of the evidence
+can be judged. Each factor votes +1, -1 or 0; the score is the weighted average of the factors that could be judged. It
+counts agreeing evidence. **It is not a probability, and the thresholds and weights are not validated on market data.**
+They are in `config/direction_thresholds.json`.
+
+| Factor | Weight | Bullish when (bearish is the mirror) |
+|---|---|---|
+| Gap, or GIFT NIFTY before the open | 1 | 0.3% or more above the previous close |
+| Global markets (S&P 500, US Tech 100, Dow, Nikkei, Hang Seng) | 1 | average up 0.5% or more and most of them up |
+| Previous day | 1 | closed up, in the top third of its range |
+| Previous day's high and low | 2 | spot above the previous high |
+| Future against its day VWAP | 3 | 0.05% or more above it |
+| Opening 15-minute range | 3 | last 5-minute close above it |
+| Highs and lows of the last three 15-minute bars | 3 | both rising |
+| Today's trend (the selector and regime classifiers) | 3 | either reads bullish and neither bearish |
+| Future volume | 2 | last 15 minutes 1.2 times the day's average, price up |
+| Future premium against yesterday's | 1 | wider by 0.1% of spot |
+| Largest open-interest strikes | 1 | spot above the call wall while it unwinds |
+| Open-interest additions | 1 | puts added 1.5 times calls |
+| Put-call ratio (open interest) | 1 | above 1.2 |
+
+- The three open-interest factors count only when price is on the same side of today's open.
+- Before 09:30 the reading is provisional with confidence LOW. "Strong" also needs two of today's price factors to agree,
+  so a gap alone never produces it.
+- India VIX, IV changes and scheduled events are shown as cautions: they say how large moves may be, not which way.
+- News headlines and FII / DII activity are shown, not scored.
+
+**What it changes.** In the `advisory` profile (`advice_direction_must_agree`), advice is NO TRADE when a bull put goes
+against a bearish reading, a bear call against a bullish one, a condor against a strong reading, or when the direction is
+unavailable. It can only block a trade, never create one. The paper shadow book is not blocked; each of its decisions
+records the direction and `direction_agrees`, so the rule can be judged on evidence later.
+
+## Scorecard
+
+Under the advice card, the credit spread and the iron condor are each scored on nine factors (directional alignment,
+technical confirmation, option chain, expected range, IV and premium, liquidity, risk and reward, event risk, data
+quality): 2, 1, 0 or not judged. Each strategy is also marked ACCEPTED, WAITING or REJECTED, with the reasons. The
+score explains a setup. It is not a probability of winning and it decides nothing.
+
+## The exact trade
+
+A recommendation lists every leg with its action, strike, expiry and quantity (lot size from the contract data times lots), and three prices that are never mixed:
+
+| Price | Meaning |
+|---|---|
+| Bid seen, ask seen | what the chain showed at the decision time |
+| Limit price | the order to place: sell at the bid, buy at the ask. Never the last traded price |
+| Expected fill | the limit price with the configured slippage against you |
+
+Bought legs are listed first. Maximum loss, maximum profit and reward to risk are after transaction costs and slippage. Stop and target are what it costs to buy the **whole position** back, because a stop on one leg could close the bought leg and leave a naked short. No probability of profit is shown: none has been validated. A recommendation whose trade table cannot be built is shown as not usable.
+
+The same analysis in five fixed sections (market, strategy, legs, risk and reward, decision) is at `http://127.0.0.1:8765/api/analysis/today`.
+
+## The advice book
+
+A second simulated book follows the recommendations at your real limits, with the same entry confirmation, direction rule, range rule, daily and weekly loss limits and exits. It enters by itself, in `trader/journal/advicebook_<date>.jsonl`, so the advice can be judged apart from the paper shadow book. It is not your account: no order is placed anywhere.
+
+The advice card obeys this book's use of your limits. While it holds a position, after its second trade of the day, or once the day's or week's loss limit leaves no room, the card says NO TRADE and why, **even if you did not take the earlier trade**.
+
+## Daily history and your own fills
+
+When the runner stops it saves one row for the day in `trader/history/`:
+
+| In the row | How it is decided |
+|---|---|
+| Reading | the first live direction at or after 09:45, fixed in advance so a day cannot be scored with its best reading |
+| Direction | right or wrong against the close; a move within `flat_day_pct` (0.25%) of the reading's price counts as flat |
+| Range | which expected-range band held the largest move from the reading's price |
+| Recommendation | strategy, strikes, limit prices, maximum loss and reasons, or why there was none |
+| Both books | their simulated trades and net result |
+| Refused entries | shadow-book trades made while the advice said no, with what they made or lost |
+
+A day whose recording ends before 15:25 is saved but not judged.
+
+```
+python -m tools.history show                  # every day, with counts
+python -m tools.history build --date 2026-12-08   # work a day out again
+python -m tools.history fill --side SELL --strike 26000 --type PE --expiry 2026-12-15 --price 54.5 --quantity 65
+python -m tools.history void 3                # cancel fill number 3; nothing is deleted
+```
+
+If you trade, record your fills: they are the only actual prices the system can know. A profit is stated for them only when every contract was bought and sold in equal quantity on that day, after estimated costs. The saved days are also at `/api/history`. Replays are not added to the history.
+
+## Paper reports
+
+When the runner stops it also writes `trader/reports/daily_<date>.txt` and `weekly_<monday>.txt`. The weekly one is on the dashboard at `/report`.
+
+```bash
+python -m tools.report daily --date 2026-12-09
+python -m tools.report weekly
+python -m tools.report analysis --at 10:30     # the five-section analysis as recorded
+```
+
+| In a report | Meaning |
+|---|---|
+| Counts as a paper session | candles reach the close, first check by 10:00, last at or after 15:15, and at least 80% of the 67 checks from 09:45 to 15:15 had usable data. Target: 30 sessions, better 60 |
+| Range | predicted at the 09:45 reading, beside what the day then did |
+| False signal | a recommendation the advice book followed to a loss, or a wrong direction reading |
+| Missed opportunity | the shadow book gained on an entry made while the advice said no |
+| Loss avoided | it lost on one |
+| Assumptions | slippage and risk per trade each book ran with |
+
+Positions closed because the runner stopped are not judged. No performance statement is made below 30 advice-book trades.
+
+## Pre-market report
+
+```
+python -m nifty_live.premarket
+```
+
+Run it before 09:15. It prints GIFT NIFTY, India VIX, global indices, the previous day, FII / DII, headlines for the largest
+index stocks, today's events and a provisional direction, and saves `data/recordings/<date>/premarket.json`. A snapshot
+taken before the open is not overwritten later. If you do not run it, the live runner takes one when it starts. FII / DII
+amounts are read as rupees crore from their size; the service's documentation says INR.
+
+## Before the first run of a week: scheduled events
+
+No new entry (either book) and no TRADE advice is made on a day the events calendar has not been reviewed for.
+
+```
+python -m tools.events status
+python -m tools.events add YYYY-MM-DD "RBI policy" --impact HIGH
+python -m tools.events reviewed-through YYYY-MM-DD     # you have entered every event up to this date
+```
+
+## Is the data current?
+
+The option chain has no timestamp of its own. A new entry is decided only when the NIFTY future's last trade (the exchange's
+clock) is within 60 s of this computer's clock and the chain has changed within 60 s. Otherwise the slot is skipped with the
+reason, and unchanged quotes are dated by when they were first seen. Keep the computer's clock synchronised.
+
+## What is recorded
+
+`data/recordings/<date>/`: `chain.csv` (quotes, plus IV, greeks, previous OI and instrument key), `candles.csv`,
+`context.csv` (NIFTY, India VIX, near future, GIFT NIFTY, S&P 500, US Tech 100, Dow, Nikkei, Hang Seng, written when they
+change) and `daily.csv` (120 days of NIFTY and VIX). VIX, the future and the daily candles feed the expected range. The
+global indices are recorded for later analysis and do not yet affect anything.
+
+## Start it (market hours, Mon-Fri 09:15-15:40 IST)
 
 ```
 $env:UPSTOX_ANALYTICS_TOKEN = "..."          # an Analytics token: it cannot trade
@@ -35,10 +246,30 @@ Without `--dashboard`, run `python tools/dashboard.py` in a second terminal inst
 
 ## What the Live page shows
 
+With the advisory profile and your limits file, the page starts with seven sections, in this order:
+
+| Section | Shows |
+|---|---|
+| Market today | NIFTY and its change, India VIX, whether the market is open, GIFT NIFTY (with the time it was collected), the future's VWAP, and the market condition |
+| Advice | TRADE, WAIT or NO TRADE, with every leg of a trade |
+| Market direction | the reading and its evidence |
+| Expected range | a chart of the three ranges with the price now and the nearest open-interest support and resistance (hover to read a band), then the figures |
+| Option chain analysis | open interest, changes, volume, IV, bid / ask, zones |
+| Risk | your limits, how much is used, and whether the current setup fits |
+| History | the last saved days; `/history` shows every day with reasons and prices |
+
+The paper shadow book follows below them.
+
+### Risk calculator
+
+`http://127.0.0.1:8765/risk` takes capital, risk percentage and number of lots, and shows the permissible risk, maximum loss per lot, permitted lots, maximum profit and loss, transaction costs and whether the budget is exceeded. It sizes the current recommendation, or a spread or iron condor you type in. It can only be stricter than your limits: entering a larger percentage does not raise them, and an uncovered short cannot be priced. With no live session that day it reads `my_advice_config.json` and says that today's losses are unknown.
+
 | Block | Meaning |
 |---|---|
 | NIFTY spot, quote age | latest recorded snapshot and how old it is |
 | NIFTY chart | the day's price, every live tick, with the opening range, the long/short trigger levels and the day average drawn as lines (intraday profile) |
+| Market direction | the five-level reading, its evidence, cautions, what would invalidate it, and the pre-market snapshot |
+| Option chain analysis | open interest, its change, volume, IV, bid / ask and zones; see "Option chain analysis" above |
 | Option chain | the 5 strikes either side of the money for the expiry in play: last, bid and ask for calls and puts, the at-the-money row in bold, and BUY / SELL marks on the legs of an open paper position |
 | Day P&L / Unrealised / Realised | **unrealised** is shown from the first poll after an entry, refreshed every poll (default 5 s). It is a simulated mark to liquidation: long leg at bid minus slippage, short leg at ask plus slippage, minus the actual entry costs and estimated exit costs. It is labelled "not evidence of profitability". |
 | Open paper position | both legs: paper entry price, current bid/ask, exit mark, per-leg P&L, and a gauge between the stop level and the profit-target level (from `config/position_thresholds.json`) |
@@ -50,9 +281,10 @@ missing, stale or one-sided the mark shows "unavailable" with the reason; a pric
 
 ## Entry rules: profiles
 
-`live_run` defaults to `--profile adaptive`: the strategy selector reads the market and picks a debit spread, a credit spread, an iron
-condor or an iron butterfly, or no trade (see [STRATEGY_SELECTOR.md](STRATEGY_SELECTOR.md), section 7). The Live page shows how each
-of the four was judged and what failed. `--profile intraday` keeps the single opening-range breakout setup entered on a retest
+`live_run` defaults to `--profile advisory`: the strategy selector reads the market and picks a bull put spread, a bear call
+spread or an iron condor, or no trade. `--profile adaptive` uses the same rules and also offers debit spreads and the iron
+butterfly (see [STRATEGY_SELECTOR.md](STRATEGY_SELECTOR.md), section 7). The Live page shows how each strategy was judged and
+what failed. `--profile intraday` keeps the single opening-range breakout setup entered on a retest
 (`INTRADAY_PLAYBOOK.md`); the older `--profile human` (vote-based trend, below) and `--profile default` (strict) are still available.
 
 ### The page, top to bottom
@@ -60,14 +292,14 @@ of the four was judged and what failed. `--profile intraday` keeps the single op
 A sticky **top bar** keeps the readiness status, data freshness and in-page navigation in view. **Overview** is the readiness status
 with the next action in one sentence, a progress stepper (market signal, confirmation, risk check, executed), the key facts and the
 day's numbers. Then the **open position** (or a ticket waiting for your yes), **what the system is waiting for** (the checklist beside
-the expected entry), **all four strategies**, the **decision history**, and **market and activity** (chart, option chain, closed trades,
+the expected entry), **the strategies**, the **decision history**, and **market and activity** (chart, option chain, closed trades,
 events; the last three fold away). Every status is a word plus an icon, never colour alone. The page works on a phone, follows your
 light or dark setting, and needs no internet. It refreshes every second and keeps any section you opened as you left it.
 
 ### Trade Readiness (adaptive profile)
 
 Under *Latest decision* the Live page shows **Trade Readiness**: the status, the market regime, the strategy being evaluated, its
-direction, the next action in plain language, the checklist, the expected entry (or ENTRY NOT AVAILABLE and why), all four strategies
+direction, the next action in plain language, the checklist, the expected entry (or ENTRY NOT AVAILABLE and why), the strategies
 side by side, and below it the **Decision history** of the day. See [STRATEGY_SELECTOR.md](STRATEGY_SELECTOR.md), section 8. The same
 data is available as JSON at `/api/trade-readiness` and `/api/decision-history`.
 

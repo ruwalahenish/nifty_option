@@ -19,6 +19,10 @@ from collections import deque
 from decimal import Decimal
 
 from . import pipeline
+from .advisory import calculator
+from .chain import analysis as chain_analysis
+from .context import market as context_mod
+from .direction import engine as direction_engine
 from .costs.models import paise
 from .data.fixture_provider import FixtureProvider
 from .data.provider import MarketDataProvider
@@ -28,6 +32,7 @@ from .intraday import setup as intraday_setup
 from .journal import journal as journal_mod
 from .market.ist import ist_datetime, to_ist
 from .positions import manager as manager_mod
+from .ranges import engine as ranges
 from .selector import readiness as readiness_mod
 
 UNREALISED_NOTE = ("UNREALISED: a simulated mark to liquidation on live quotes, after entry costs and estimated exit "
@@ -72,11 +77,16 @@ def _s(x):
 
 
 class LiveSession(object):
-    def __init__(self, ctx, kill_dir, journal, day, run_label=None, auto_entry=False):
+    def __init__(self, ctx, kill_dir, journal, day, run_label=None, auto_entry=False, advice_cfg=None,
+                 prior_week_loss=Decimal(0), book_journal=None, book_week_loss=Decimal(0)):
         paper_only.assert_paper_only(ctx.cfg)
+        # the advice book follows the recommendations at the real limits, in its own journal, with the same engine
+        self.book_journal, self.book_week_loss = book_journal, Decimal(book_week_loss)
+        self.book = None
         self.auto_entry = bool(auto_entry)           # operator's choice: enter risk-approved PAPER tickets automatically
         self.ctx, self.kill_dir, self.journal, self.day = ctx, kill_dir, journal, day
         self.run_label = run_label
+        self.advice_cfg, self.prior_week_loss = advice_cfg, Decimal(prior_week_loss)
         self._inner = None
         self._provider = _RollingProvider(lambda: self._inner)
         self._slots = pipeline.tick_times(ctx, day)
@@ -112,8 +122,18 @@ class LiveSession(object):
     def _open(self, now):
         self.runner = pipeline.DayRunner(self._provider, self.day, self.ctx, self.kill_dir, self.journal,
                                          hold_unanswered=not self.auto_entry, auto_entry=self.auto_entry,
-                                         restore=True)
+                                         restore=True, advice_cfg=self.advice_cfg,
+                                         prior_week_loss=self.prior_week_loss)
         self.runner.start(now)
+        if self.book_journal is not None and self.advice_cfg is not None and self.ctx.selector_params is not None:
+            self.book = pipeline.DayRunner(
+                self._provider, self.day, self.ctx._replace(cfg=self.advice_cfg,
+                                                            short_outside_range=self.ctx.advice_short_outside_range),
+                self.kill_dir, self.book_journal, auto_entry=True, restore=True,
+                prior_week_loss=self.book_week_loss, direction_veto=self.ctx.advice_direction_rule)
+            self.book.start(now)
+            if self.runner.advisor is not None:        # the card obeys the day and week limits of what follows it
+                self.runner.advisor.account = lambda: (self.book.mgr.ledger, self.book_week_loss)
         # a restart mid-day keeps the day's decision history: rebuild it from the journal
         try:
             self._history = readiness_mod.history_from_records(journal_mod.read_records(self.journal.path))
@@ -161,6 +181,7 @@ class LiveSession(object):
                     out.append("slot %s: positions managed, no new decision" % slot.strftime("%H:%M"))
                 self._journal_marks(now)
                 self._note_exits(now, out)
+                self._step_book(now, skip, out)
         for text in out:
             self.note(now, text)
         self._last_now = now
@@ -252,6 +273,8 @@ class LiveSession(object):
             return self.summary
         now = to_ist(now)
         self.summary = self.runner.finish(now)
+        if self.book is not None:
+            self.book.finish(now)
         self.finished = True
         self.note(now, "session finished: %d completed paper trade(s), %d critical exception(s)" % (
             self.summary.exits, self.summary.criticals))
@@ -264,11 +287,12 @@ class LiveSession(object):
             self._exits_seen = done
             out.append("a paper position was closed")
 
-    def _unrealised(self, position_id, now):
+    def _unrealised(self, position_id, now, runner=None):
         """(unrealised dict or None, exit fills, [problem texts]) for one open position. Never raises."""
-        pm = self.runner.pm
+        runner = runner or self.runner
+        pm = runner.pm
         try:
-            fills, problems = self.runner.ex.preview_exit(position_id, now)
+            fills, problems = runner.ex.preview_exit(position_id, now)
         except NiftyError as e:
             return None, (), [str(e)]
         if problems:
@@ -279,12 +303,55 @@ class LiveSession(object):
             return None, fills, [str(e)]
         return rep.get("unrealized"), fills, []
 
-    def _journal_marks(self, now):
-        for p in self.runner.pm.active():
-            u, _, _ = self._unrealised(p.position_id, now)
+    def _journal_marks(self, now, runner=None):
+        runner = runner or self.runner
+        for p in runner.pm.active():
+            u, _, _ = self._unrealised(p.position_id, now, runner)
             if u is not None:
-                self.journal.append("MARK", now, {"position_id": p.position_id, "state": p.state,
-                                                  "unrealized": u, "note": UNREALISED_NOTE})
+                runner.journal.append("MARK", now, {"position_id": p.position_id, "state": p.state,
+                                                    "unrealized": u, "note": UNREALISED_NOTE})
+
+    def _step_book(self, now, skip, out):
+        """The advice book's turn at a slot: manage what it holds, then follow a recommendation if there is one."""
+        if self.book is None:
+            return
+        exits = len(self.book.journaled_exit)
+        if self.book.tick(now, skip_entry_reason=skip) == "ENTERED":
+            out.append("advice book: the recommendation was entered as a simulated position")
+        if len(self.book.journaled_exit) > exits:
+            out.append("advice book: its simulated position was closed")
+        self._journal_marks(now, self.book)
+
+    def _market_session(self, now):
+        """NOT OPEN YET, OPEN or CLOSED for the session day, from the exchange calendar."""
+        try:
+            session = self.ctx.calendar.session(self.day)
+        except NiftyError:
+            return None
+        if session is None or now.date() > self.day or (now.date() == self.day and now.time() > session.close):
+            return "CLOSED"
+        return "NOT OPEN YET" if now.date() < self.day or now.time() < session.open else "OPEN"
+
+    def book_view(self, now):
+        """What following the advice has done today (simulated), or None without an advice book."""
+        if self.book is None:
+            return None
+        trades = []
+        for p in self.book.pm.positions():
+            closed = p.state == manager_mod.CLOSED
+            if closed:
+                net = self.book.pm.pnl_report(p.position_id)["net_realized_pnl_inr"]
+            else:
+                u, _, _ = self._unrealised(p.position_id, now, self.book)
+                net = None if u is None else str(u["net_pnl_inr"])
+            trades.append({"strategy": p.strategy_type, "entry_time": p.entry_time.isoformat(), "closed": closed,
+                           "exit_reason": p.exit_reason, "net_pnl_inr": net,
+                           "legs": [{"contract": f.contract.symbol, "side": f.side, "units": f.units,
+                                     "entry": str(f.fill_price)}
+                                    for f in self.book.ex.position(p.position_id).entry_fills]})
+        carried = [{"strategy": "earlier run", "entry_time": t["opened_at"], "closed": True, "legs": t["legs"],
+                    "exit_reason": t["exit_reason"], "net_pnl_inr": t["net"]} for t in self.book._carried]
+        return {"trades": carried + trades}
 
     def _totals(self, now):
         """(realised net, unrealised net or None-if-any-mark-missing, per-position views)."""
@@ -371,27 +438,40 @@ class LiveSession(object):
                       "next": next((s.isoformat() for s in self._slots if s > now), None)},
             "limits": {"max_trades_per_day": cfg.max_trades_per_day, "risk_per_trade_inr": _s(cfg.risk_per_trade_inr),
                        "max_daily_loss_inr": _s(cfg.max_daily_loss_inr), "flat_by_ist": cfg.flat_by_ist,
+                       "max_weekly_loss_inr": _s(cfg.max_weekly_loss_inr),
+                       "week_loss_before_today_inr": _s(self.prior_week_loss),
                        "entry_window": [cfg.entry_window_start_ist, cfg.entry_window_end_ist]},
             "market": None, "last_decision": None, "pending_tickets": [], "open_positions": [], "closed_trades": [],
             "totals": None, "curve": self._curve, "events": list(self._events), "spot_series": [], "candle_closes": [],
-            "levels": None, "chain_view": None}
+            "levels": None, "chain_view": None, "advice": None, "expected_range": None, "chain_analysis": None,
+            "direction": None, "premarket": None, "advice_book": None, "market_session": self._market_session(now),
+            "real_limits": None if self.advice_cfg is None else calculator.limits_from(
+                self.advice_cfg, None if self.book is None else self.book.mgr, self.book_week_loss)}
         chain = None
         if self._inner is not None:
             try:
                 chain = self._inner.get_option_chain(as_of=now)         # only what was known at `now`
             except DataNotAvailable:
                 chain = None
+        if self._inner is not None:                             # also before the open, when there is no chain yet
+            view["direction"] = direction_engine.at(self._inner, self.ctx, now)
+            view["premarket"] = context_mod.premarket_at(self._inner.scenario.context, now)
         if chain is not None:
             bars = self._bars(now)
             view["spot_series"] = self._spots
             view["candle_closes"] = [[c.end.isoformat(), str(c.close)] for c in bars]
             view["levels"] = self._levels(bars, now)
             view["chain_view"] = self._chain_view(chain)
+            view["chain_analysis"] = chain_analysis.at(self._inner, self.ctx, now)
+            view["expected_range"] = ranges.build(self._inner.scenario.context, chain, now, self.ctx.calendar,
+                                                  self.ctx.strategy_params.min_days_to_expiry)
             view["market"] = {"spot": _s(chain.spot), "chain_time": chain.snapshot_time.isoformat(),
                               "data_age_seconds": int((now - chain.snapshot_time).total_seconds()),
                               "quotes_in_snapshot": len(chain.quotes), "data_label": self._inner.scenario.data_label}
         if self.runner is None:
             return view
+        view["advice"] = self.runner.last_advice
+        view["advice_book"] = self.book_view(now)
         view["status"] = "FINISHED" if self.finished else (
             "WAITING_FOR_FIRST_SLOT" if self._last_slot is None else "RUNNING")
         realised, unrealised, open_views, closed_views = self._totals(now)

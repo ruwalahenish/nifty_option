@@ -89,7 +89,8 @@ loss is then capped at width - credit. Nothing else changes: the debit-spread mo
 
 ## 7. Live paper trading: the `adaptive` profile
 
-The selector now decides live. `python -m nifty_live.live_run` defaults to `--profile adaptive` (`config/profiles/adaptive/`),
+The selector now decides live. `python -m nifty_live.live_run` defaults to `--profile advisory`, which is `adaptive`
+(`config/profiles/adaptive/`) limited to the credit spread and the iron condor. Use `--profile adaptive` for all four,
 and `run-day --profile adaptive` replays it on a recorded or fixture day. The opening-range breakout is still available as
 `--profile intraday` (see [INTRADAY_PLAYBOOK.md](INTRADAY_PLAYBOOK.md)); it is no longer the default and no longer decides entries
 in the adaptive profile.

@@ -212,3 +212,56 @@ def band_svg(zones, spot, day_low=None, day_high=None):
         x(now), h - 3, anchor, esc("{:,.2f}".format(now))))
     out.append("</svg>")
     return "".join(out)
+
+
+def range_svg(spot, expected, support=None, resistance=None):
+    """The three expected ranges as nested bands on one price axis, with the price now and the nearest open-interest
+    support and resistance. Hovering a band or marker names it; the range table beside it gives the same figures."""
+    centre, now = _num((expected or {}).get("spot")), _num(spot)
+    bands = []
+    for name, key, shade in (("Wide", "wide_points", ".14"), ("Base", "base_points", ".30"),
+                             ("Conservative", "conservative_points", ".55")):
+        points = _num((expected or {}).get(key))
+        if points is not None and centre is not None:
+            bands.append((name, centre - points, centre + points, shade))
+    if not bands or now is None:
+        return ""
+    reach = max(b[2] - b[1] for b in bands)
+    marks = [(word, v) for word, v in (("support", _num(support)), ("resistance", _num(resistance)))
+             if v is not None and abs(v - centre) <= reach]
+    values = [now] + [v for _, a, b, _ in bands for v in (a, b)] + [v for _, v in marks]
+    lo, hi = min(values), max(values)
+    pad = (hi - lo) * Decimal("0.06") or Decimal(1)
+    lo, hi = lo - pad, hi + pad
+    w, left = 960, 6                                    # close to the card's width, so the text is not blown up
+
+    def x(v):
+        return left + (w - 2 * left) * float((v - lo) / (hi - lo))
+
+    def anchor(v):
+        return "end" if x(v) > w * 0.8 else "start" if x(v) < w * 0.2 else "middle"
+
+    def figure(v):
+        return "{:,.0f}".format(v)
+    out = ["<svg class=rc viewBox='0 0 %d 132' role=img aria-label='Expected range today and the price now'>" % w,
+           "<line x1=%d x2=%d y1=70 y2=70 stroke='var(--line)' stroke-width=1 />" % (left, w - left)]
+    for name, low, high, shade in bands:
+        out.append("<g><rect x=%.1f y=46 width=%.1f height=48 rx=4 fill='var(--accent)' fill-opacity='%s' />"
+                   "<text class=tip x=%d y=12 fill='var(--ink)' font-size=12>%s range: %s to %s</text></g>" % (
+                       x(low), max(x(high) - x(low), 2), shade, left, esc(name), figure(low), figure(high)))
+    edge = next((b for b in bands if b[0] == "Base"), bands[0])
+    for word, v in (("low", edge[1]), ("high", edge[2])):
+        out.append("<text x=%.1f y=108 fill='var(--mute)' font-size=12 text-anchor=%s>%s %s %s</text>" % (
+            x(v), anchor(v), esc(edge[0].lower()), word, figure(v)))
+    for word, v in marks:
+        out.append("<g><line x1=%.1f x2=%.1f y1=46 y2=94 stroke='var(--ink)' stroke-width=2 stroke-dasharray='3 3' />"
+                   "<rect x=%.1f y=40 width=14 height=60 fill='transparent' />"
+                   "<text x=%.1f y=125 fill='var(--mute)' font-size=12 text-anchor=%s>%s %s</text>"
+                   "<text class=tip x=%d y=12 fill='var(--ink)' font-size=12>Open-interest %s at %s, %s points from the price"
+                   "</text></g>" % (x(v), x(v), x(v) - 7, x(v), anchor(v), esc(word), figure(v), left, esc(word), figure(v),
+                                    figure(abs(v - now))))
+    out.append("<line x1=%.1f x2=%.1f y1=36 y2=94 stroke='var(--ink)' stroke-width=2 />"
+               "<circle cx=%.1f cy=70 r=6 fill='var(--ink)' stroke='var(--surface)' stroke-width=2 />"
+               "<text x=%.1f y=30 fill='var(--ink)' font-size=13 font-weight=700 text-anchor=%s>now %s</text></svg>" % (
+                   x(now), x(now), x(now), x(now), anchor(now), "{:,.2f}".format(now)))
+    return "".join(out)

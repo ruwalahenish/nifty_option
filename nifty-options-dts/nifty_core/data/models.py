@@ -107,7 +107,8 @@ class OptionContract(namedtuple("OptionContract", "underlying expiry strike opti
                              self.option_type)
 
 
-class OptionQuote(namedtuple("OptionQuote", "contract timestamp bid ask ltp bid_qty ask_qty volume open_interest")):
+class OptionQuote(namedtuple("OptionQuote", "contract timestamp bid ask ltp bid_qty ask_qty volume open_interest "
+                                            "iv previous_oi")):
     """Market data for one option at one moment. Fields the source lacks are None.
 
     There is deliberately no lot_size here: it comes from the versioned contract layer.
@@ -115,7 +116,7 @@ class OptionQuote(namedtuple("OptionQuote", "contract timestamp bid ask ltp bid_
     __slots__ = ()
 
     def __new__(cls, contract, timestamp, bid=None, ask=None, ltp=None, bid_qty=None, ask_qty=None,
-                volume=None, open_interest=None):
+                volume=None, open_interest=None, iv=None, previous_oi=None):
         if not isinstance(contract, OptionContract):
             raise DataValidationError("MISSING_REQUIRED", "contract must be an OptionContract")
         ts = aware(timestamp, "quote timestamp")
@@ -127,7 +128,9 @@ class OptionQuote(namedtuple("OptionQuote", "contract timestamp bid ask ltp bid_
         return super(OptionQuote, cls).__new__(
             cls, contract, ts, b, a, last,
             count(bid_qty, "bid_qty", "NEGATIVE_VOLUME"), count(ask_qty, "ask_qty", "NEGATIVE_VOLUME"),
-            count(volume, "volume", "NEGATIVE_VOLUME"), count(open_interest, "open_interest", "NEGATIVE_OPEN_INTEREST"))
+            count(volume, "volume", "NEGATIVE_VOLUME"), count(open_interest, "open_interest", "NEGATIVE_OPEN_INTEREST"),
+            money(iv, "iv", allow_none=True, allow_zero=False),           # percent, as the data service reports it
+            count(previous_oi, "previous_oi", "NEGATIVE_OPEN_INTEREST"))   # open interest at the previous day's close
 
     @property
     def is_two_sided(self):

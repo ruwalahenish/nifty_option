@@ -4,7 +4,8 @@
 
 The strategy step is one of two engines, chosen by the profile. The opening-range profile ("intraday") proposes a bull
 call or bear put debit spread from one fixed setup. The adaptive profile ("adaptive") reads the market and lets the
-selector pick one of four strategies (debit spread, credit spread, iron condor, iron butterfly) or no trade; its pick
+selector pick one of four strategies (debit spread, credit spread, iron condor, iron butterfly; a profile such as
+"advisory" may offer only some of them) or no trade; its pick
 must repeat for `entry_confirmations` consecutive slots before it goes to the risk gate. Everything after the strategy
 step (risk gate, ticket, paper entry, position management, journal) is the same for every strategy.
 
@@ -24,8 +25,10 @@ from collections import Counter, namedtuple
 from decimal import Decimal
 
 from . import approval as approval_mod
+from .advisory import advice as advice_mod
 from .contracts import ContractSpecs, hhmm
 from .costs.engine import load_cost_engine
+from .costs.models import paise
 from .errors import ConfigError, JournalError, RiskViolation
 from .execution import paper as paper_mod
 from .guards import paper_only
@@ -35,22 +38,26 @@ from .market.calendar_nse import NseCalendar
 from .market.ist import ist_datetime, slot_floor
 from .positions import manager as manager_mod
 from .positions import params as position_params
+from .ranges import engine as ranges
 from .regime import params as regime_params
 from .risk import engine as risk_engine
 from .selector import engine as selector_engine
 from .selector import exits as selector_exits
 from .selector import params as selector_params_mod
 from .selector import readiness as readiness_mod
+from .direction import engine as direction_engine
+from .direction import params as direction_params
 from . import legs as legs_mod
 from .risk import ledger as ledger_mod
 from .strategy import engine as strategy_engine
 from .strategy import params as strategy_params
-from .versioned import ROOT
+from .versioned import ROOT, load_json
 
 TICK_MINUTES = 5
 Context = namedtuple("Context", (
     "cfg specs calendar cost_engine strategy_params regime_params position_params data_mode setup_params "
-    "selector_params"), defaults=(None, None))
+    "selector_params allowed_strategies short_outside_range advice_short_outside_range "
+    "direction_params advice_direction_rule"), defaults=(None, None, None, False, False, None, False))
 DaySummary = namedtuple("DaySummary", (
     "day status_counts entries exits criticals net_pnl_inr tickets_awaiting final_ledger journal_path"))
 AUTO_REPLY = "(automatic paper entry: no human reply)"
@@ -59,15 +66,58 @@ AUTO_WHY = ("automatic paper entry is switched on for this run by the operator, 
 PendingTicket = namedtuple("PendingTicket", "ticket approval candidate regime_label decided_at")
 
 
+RANGE_RULE_KEYS = ("paper_short_strikes_outside_range", "advice_short_strikes_outside_range")
+DIRECTION_RULE_KEY = "advice_direction_must_agree"
+
+
+def _check_profile_name(profile):
+    if not isinstance(profile, str) or not re.match(r"^[a-z0-9_-]+$", profile):
+        raise ConfigError("profile names use only lower-case letters, digits, - and _ (got %r)" % (profile,))
+
+
+def profile_doc(profile):
+    """config/profiles/<profile>/profile.json, or {} when the profile has none. It may name a parent profile whose
+    threshold files are used where this one has none ("extends"), and the only strategies to offer."""
+    if profile in (None, "default"):
+        return {}
+    _check_profile_name(profile)
+    path = os.path.join(ROOT, "config", "profiles", profile, "profile.json")
+    if not os.path.exists(path):
+        return {}
+    doc = load_json(path, "profile")
+    if doc.get("schema_version") != 1 or doc.get("kind") != "PROFILE":
+        raise ConfigError('%s needs "schema_version": 1 and "kind": "PROFILE"' % path)
+    parent, allowed = doc.get("extends"), doc.get("allowed_strategies")
+    if parent is not None:
+        _check_profile_name(parent)
+        if parent == profile or os.path.exists(os.path.join(ROOT, "config", "profiles", parent, "profile.json")):
+            raise ConfigError("profile %r can only extend a plain profile, not %r" % (profile, parent))
+    if allowed is not None and (not isinstance(allowed, list) or not allowed
+                                or any(k not in selector_engine.STRATEGIES for k in allowed)):
+        raise ConfigError("allowed_strategies must be a non-empty list from %s" % ", ".join(selector_engine.STRATEGIES))
+    for key in RANGE_RULE_KEYS:
+        if key not in doc:
+            continue
+        if not isinstance(doc[key], bool):
+            raise ConfigError("%s must be true or false" % key)
+        if doc[key] and (allowed is None or not set(allowed) <= {selector_engine.CREDIT, selector_engine.CONDOR}):
+            raise ConfigError("%s only applies to the credit spread and the iron condor" % key)
+    if not isinstance(doc.get(DIRECTION_RULE_KEY, False), bool):
+        raise ConfigError("%s must be true or false" % DIRECTION_RULE_KEY)
+    return doc
+
+
 def profile_file(profile, name, required=True):
     """Path of a threshold file inside config/profiles/<profile>/, or None for the default (strict) files (and, when
     required=False, for a profile that simply has no such file)."""
     if profile in (None, "default"):
         return None
-    if not re.match(r"^[a-z0-9_-]+$", profile):
-        raise ConfigError("profile names use only lower-case letters, digits, - and _ (got %r)" % (profile,))
+    _check_profile_name(profile)
     path = os.path.join(ROOT, "config", "profiles", profile, name)
     if not os.path.exists(path):
+        parent = profile_doc(profile).get("extends")
+        if parent is not None:
+            return profile_file(parent, name, required)
         if not required:
             return None
         raise ConfigError("profile %r has no %s (looked in config/profiles/%s/)" % (profile, name, profile))
@@ -84,10 +134,24 @@ def load_context(cfg, data_mode="fixture", profile=None):
     setup = intraday_params.load_params(setup_file) if setup_file else None
     selector_file = profile_file(profile, "selector_thresholds.json", required=False)     # only the adaptive profile
     selector = selector_params_mod.load_params(selector_file) if selector_file else None
+    doc = profile_doc(profile)
+    paper_rule, advice_rule = (bool(doc.get(key)) for key in RANGE_RULE_KEYS)
     return Context(cfg, specs, NseCalendar.load(specs=specs, data_mode=data_mode), load_cost_engine(data_mode=data_mode),
                    strategy_params.load_params(profile_file(profile, "strategy_thresholds.json")),
                    regime_params.load_params(profile_file(profile, "regime_thresholds.json")),
-                   position_params.load_params(), data_mode, setup, selector)
+                   position_params.load_params(), data_mode, setup, selector,
+                   tuple(doc.get("allowed_strategies") or ()) or None, paper_rule, advice_rule,
+                   direction_params.load_params(), bool(doc.get(DIRECTION_RULE_KEY)))
+
+
+def _shorts_outside(candidate, expected):
+    """Whether every short strike is at least the expected one-day move from spot (None when that cannot be said).
+    Recorded with each paper pick, so the rule can be judged on evidence."""
+    base = ranges.base_points(expected)
+    if base is None:
+        return None
+    spot = Decimal(expected["spot"])
+    return all(abs(leg.contract.strike - spot) >= base for leg in legs_mod.legs_of(candidate) if not leg.is_long)
 
 
 def _reason_list(reasons):
@@ -204,6 +268,23 @@ def restore_trades(journal, day):
     return out
 
 
+_JournalFile = namedtuple("_JournalFile", "path")
+
+
+def week_loss_before(journal_dir, day, book="live"):
+    """Net losses of the live paper days of `day`'s week before `day` (Monday to yesterday), read from their journals.
+    `book` is the journal name prefix: "live" for the shadow book, "advicebook" for the book that follows the advice.
+    Each losing day counts in full: a profitable day does not buy back room under the weekly limit."""
+    total, d = Decimal(0), day - datetime.timedelta(days=day.weekday())
+    while d < day:
+        path = os.path.join(journal_dir, "%s_%s.jsonl" % (book, d.isoformat()))
+        if os.path.exists(path):
+            net = sum((Decimal(t["net"]) for t in restore_trades(_JournalFile(path), d)), Decimal(0))
+            total += max(Decimal(0), -net)
+        d += datetime.timedelta(days=1)
+    return total
+
+
 class DayRunner(object):
     """One paper day, advanced one decision time at a time.
 
@@ -214,8 +295,9 @@ class DayRunner(object):
     """
 
     def __init__(self, provider, day, ctx, kill_dir, journal, answers=None, hold_unanswered=False, auto_entry=False,
-                 restore=False):
+                 restore=False, advice_cfg=None, prior_week_loss=Decimal(0), direction_veto=False):
         paper_only.assert_paper_only(ctx.cfg)
+        self.direction_veto = bool(direction_veto)       # only the advice book obeys the direction; the shadow book records it
         self.provider, self.day, self.ctx, self.journal = provider, day, ctx, journal
         self.kill_dir = kill_dir
         self._pick, self._pick_count = None, 0        # adaptive: the strategy picked at the last slots, and for how many in a row
@@ -231,7 +313,13 @@ class DayRunner(object):
         if not restore:
             _refuse_second_traded_run(journal, day)
         cfg = ctx.cfg
-        self.mgr = risk_engine.RiskManager(cfg, ctx.cost_engine, ctx.specs, ctx.calendar, kill_dir, day)
+        self.mgr = risk_engine.RiskManager(cfg, ctx.cost_engine, ctx.specs, ctx.calendar, kill_dir, day, prior_week_loss)
+        # advice at the user's real limits: computed beside the paper book, whatever the book is doing
+        self.advisor, self.last_advice = None, None
+        if advice_cfg is not None and ctx.selector_params is not None:
+            paper_only.assert_paper_only(advice_cfg)
+            self.advisor = advice_mod.Advisor(provider, day, ctx._replace(
+                cfg=advice_cfg, short_outside_range=ctx.advice_short_outside_range), kill_dir)
         self.ex = paper_mod.PaperExecutor(cfg, ctx.cost_engine, ctx.specs, ctx.calendar, self.mgr, provider)
         setup_exit = None
         if ctx.selector_params is not None:
@@ -260,7 +348,11 @@ class DayRunner(object):
             "data_mode": ctx.data_mode, "config_fingerprint": risk_engine.config_fingerprint(ctx.cfg),
             "strategy_thresholds": ctx.strategy_params.fingerprint, "regime_thresholds": ctx.regime_params.fingerprint,
             "position_thresholds": ctx.position_params.fingerprint, "answers_supplied": len(self.answers),
-            "scenario": getattr(getattr(self.provider, "scenario", None), "name", None)}
+            "scenario": getattr(getattr(self.provider, "scenario", None), "name", None),
+            "assumptions": {"slippage_points_per_leg": str(ctx.cfg.slippage_points_per_leg),
+                            "risk_per_trade_inr": str(paise(ctx.cfg.risk_per_trade_inr)),
+                            "max_daily_loss_inr": str(paise(ctx.cfg.max_daily_loss_inr)),
+                            "max_trades_per_day": ctx.cfg.max_trades_per_day}}
         if ctx.setup_params is not None:
             payload["intraday_setup_thresholds"] = ctx.setup_params.fingerprint
         if ctx.selector_params is not None:
@@ -305,15 +397,21 @@ class DayRunner(object):
         # 1 manage open positions first
         for res in self.pm.manage_all(t):
             _journal_position(journal, t, res, self.pm, self.journaled_exit)
+        if self.advisor is not None:
+            self.last_advice = self.advisor.at(t, skip_entry_reason)
+            journal.append("ADVICE", t, self.last_advice)
         snap = self.mgr.snapshot()
         if slot_floor(t).time() > hhmm(cfg.entry_window_end_ist) or t.time() >= hhmm(cfg.flat_by_ist):
             return None
         if self.pm.active():
             return None
-        if snap.trades_today >= cfg.max_trades_per_day or snap.realized_loss_used_inr >= cfg.max_daily_loss_inr:
+        week_done = cfg.max_weekly_loss_inr is not None and self.mgr.week_loss_used() >= cfg.max_weekly_loss_inr
+        if (snap.trades_today >= cfg.max_trades_per_day or snap.realized_loss_used_inr >= cfg.max_daily_loss_inr
+                or week_done):
             if not self.locked:
                 self.locked = True
-                journal.append("DAY_LOCKED", t, {"reason": "trade count or daily loss limit reached",
+                journal.append("DAY_LOCKED", t, {"reason": "weekly loss limit reached" if week_done
+                                                  else "trade count or daily loss limit reached",
                                                   "trades_today": snap.trades_today,
                                                   "realized_loss_used_inr": str(snap.realized_loss_used_inr)})
             return None
@@ -456,14 +554,16 @@ class DayRunner(object):
             have = self._pick_count
         else:
             self._pick, self._pick_count = None, 0
+        direction = direction_engine.at(provider, ctx, t)
         record = {"decision_time": t.isoformat(), "inputs_hash": _selector_inputs_hash(provider, sel, ctx),
                   "regime": {"label": analysis.structure if analysis is not None else (sel.regime_label or "UNKNOWN"),
                              "evidence_score": None, "bull_votes": None, "bear_votes": None, "reasons": [],
                              "thresholds_fingerprint": ctx.regime_params.fingerprint},
                   "strategy": {"outcome": "CANDIDATE" if sel.outcome == selector_engine.TRADE else "NO_TRADE",
-                               "reasons": _reason_list(sel.reasons), "candidates_tested": len(selector_engine.STRATEGIES),
+                               "reasons": _reason_list(sel.reasons), "candidates_tested": len(ctx.allowed_strategies or selector_engine.STRATEGIES),
                                "thresholds_fingerprint": p.fingerprint},
-                  "selector": _selector_summary(sel),
+                  "selector": _selector_summary(sel), "expected_range": sel.expected_range,
+                  "direction": direction_engine.summary(direction),
                   "readiness": readiness_mod.build(sel, p, ctx.cfg, None if have is None else {"have": have})}
         self.last_decision = record
         if sel.outcome != selector_engine.TRADE:
@@ -472,6 +572,17 @@ class DayRunner(object):
             return "NO_TRADE"
         cand = sel.candidate
         kind = cand.strategy_type
+        record["short_strikes_outside_range"] = _shorts_outside(cand, sel.expected_range)
+        level = record["direction"]["level"]                 # recorded for the paper book, never blocking it
+        record["direction_agrees"] = None if level == direction_engine.UNAVAILABLE else not direction_engine.against(
+            {"BULL_PUT_CREDIT": "BULL", "BEAR_CALL_CREDIT": "BEAR"}.get(kind), level)
+        veto = advice_mod.direction_veto(kind, direction) if self.direction_veto else None
+        if veto is not None:
+            record["strategy"]["outcome"] = "NO_TRADE"
+            record["strategy"]["reasons"] = [{"code": veto[0], "text": veto[1]}]
+            record["status"] = "NO_TRADE"
+            self._append_decision(t, record)
+            return "NO_TRADE"
         if self._pick_count < p.entry_confirmations:
             record["strategy"]["outcome"] = "NO_TRADE"
             record["strategy"]["reasons"] = [{"code": "AWAITING_CONFIRMATION", "text": (
