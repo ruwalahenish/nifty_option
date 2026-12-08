@@ -171,7 +171,7 @@ class SectionTests(SessionBase):
     def test_the_seven_sections_come_before_the_paper_shadow_book(self):
         _, html = self.html()
         order = [html.index("<section id=%s>" % key) for key in
-                 ("today", "advice", "direction", "range", "chain", "risk", "pastdays", "shadow")]
+                 ("advice", "today", "direction", "range", "chain", "risk", "pastdays", "shadow")]
         self.assertEqual(order, sorted(order))
         for target in re.findall(r"<a href='#(\w+)'>", html):
             if target != "direction":                       # the fixture has no direction evidence on some days
@@ -185,6 +185,50 @@ class SectionTests(SessionBase):
         for text in ("Market today", "India VIX", "GIFT NIFTY", "Future VWAP", "Open the risk calculator",
                      "1 made, 1 lot(s) open", "No day has been saved yet"):
             self.assertIn(text, html)
+
+    def suggestion(self, change=None, later=0):
+        view, path = self.state_file(self.session())
+        if change:
+            change(view)
+            live_run.write_state(view, path)
+        html = live_ui.live_fragment(path, self.journals, now=T1230 + datetime.timedelta(seconds=later))
+        section = html[html.index("<section id=advice>"):html.index("<section id=today>")]
+        taken = []
+        for row in re.findall(r"<tr>(.*?)</tr>", section.split("</table>")[0], re.S):
+            cells = [re.sub(r"<[^>]+>", "", c) for c in re.findall(r"<td[^>]*>(.*?)</td>", row, re.S)]
+            if cells and cells[2].endswith(("TAKE", "WAIT")):
+                taken.append(cells[0])
+        return section, taken
+
+    def test_the_suggestion_names_the_strategy_to_take_and_marks_only_that_one(self):
+        section, taken = self.suggestion()
+        self.assertIn("Strategy suggestion: right now", section)
+        self.assertIn("Take now: Iron Condor", section)
+        self.assertIn("Limit price", section)
+        self.assertEqual(taken, ["Iron Condor"])
+        for name in ("Bull Put Spread", "Bear Call Spread", "No Trade"):
+            self.assertIn(name, section)
+
+    def test_expired_closed_or_old_advice_offers_nothing_to_take(self):
+        section, taken = self.suggestion(later=90)
+        self.assertIn("Do not take it now", section)
+        self.assertEqual(taken, ["No Trade"])
+        for change, later, words in ((lambda v: v.update(market_session="CLOSED"), 0, "the market is closed"),
+                                     (None, 1200, "more than 10 minutes old")):
+            section, taken = self.suggestion(change, later)
+            self.assertIn(words, section)
+            self.assertEqual(taken, ["No Trade"])
+            self.assertNotIn("Limit price", section)
+            self.assertNotIn("Take now", section)
+
+    def test_an_unconfirmed_pick_still_means_no_trade(self):
+        def waiting(view):
+            view["advice"].update(status="WAITING_CONFIRMATION", trade=None,
+                                  reasons=[{"code": "AWAITING_CONFIRMATION", "text": "one more check"}])
+        section, taken = self.suggestion(waiting)
+        self.assertIn("Wait: Iron Condor is not confirmed yet", section)
+        self.assertEqual(taken, ["Iron Condor", "No Trade"])
+        self.assertNotIn("Limit price", section)
 
     def test_the_market_session_word_follows_the_clock(self):
         s = self.session()

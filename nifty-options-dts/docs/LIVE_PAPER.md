@@ -250,8 +250,8 @@ With the advisory profile and your limits file, the page starts with seven secti
 
 | Section | Shows |
 |---|---|
+| Strategy suggestion: right now | what to take now (or no trade), each strategy marked TAKE, WAIT or NO with the reason, and every leg of a trade. A trade's prices are usable for 60 seconds. Nothing is offered once they expire, when the market is shut, or when checks have stopped |
 | Market today | NIFTY and its change, India VIX, whether the market is open, GIFT NIFTY (with the time it was collected), the future's VWAP, and the market condition |
-| Advice | TRADE, WAIT or NO TRADE, with every leg of a trade |
 | Market direction | the reading and its evidence |
 | Expected range | a chart of the three ranges with the price now and the nearest open-interest support and resistance (hover to read a band), then the figures |
 | Option chain analysis | open interest, changes, volume, IV, bid / ask, zones |
