@@ -1,7 +1,43 @@
 {
   "schema_version": 1,
   "kind": "EVENT_CALENDAR",
-  "reviewed_through": null,
-  "reviewed_on": null,
-  "events": []
+  "reviewed_through": "2026-12-31",
+  "reviewed_on": "2026-12-08",
+  "events": [
+    {
+      "date": "2026-12-10",
+      "name": "US CPI (19:00 IST)",
+      "impact": "MEDIUM"
+    },
+    {
+      "date": "2026-12-10",
+      "name": "US Federal Reserve rate decision (overnight)",
+      "impact": "HIGH"
+    },
+    {
+      "date": "2026-12-14",
+      "name": "India CPI (after close)",
+      "impact": "MEDIUM"
+    },
+    {
+      "date": "2026-12-14",
+      "name": "India WPI",
+      "impact": "LOW"
+    },
+    {
+      "date": "2026-12-18",
+      "name": "RBI MPC minutes",
+      "impact": "LOW"
+    },
+    {
+      "date": "2026-12-28",
+      "name": "India industrial production (IIP)",
+      "impact": "LOW"
+    },
+    {
+      "date": "2026-12-31",
+      "name": "US Federal Reserve minutes (overnight)",
+      "impact": "LOW"
+    }
+  ]
 }
