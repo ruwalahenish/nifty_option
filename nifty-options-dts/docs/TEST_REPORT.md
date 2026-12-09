@@ -4,10 +4,10 @@
 
 | Interpreter | Result |
 |---|---|
-| Python 3.13.5 | 1,245 passed, 0 failed |
-| Python 3.14.3 | 1,245 passed, 0 failed |
+| Python 3.13.5 | 1,290 passed, 0 failed |
+| Python 3.14.3 | 1,290 passed, 0 failed |
 
-851 unit, 336 integration, 58 safety. Tests run offline and fail if they open a connection. 1,038 tests existed before this work; they still pass, a few of them updated where behaviour was deliberately changed.
+888 unit, 344 integration, 58 safety. Tests run offline and fail if they open a connection. 1,038 tests existed before this work; they still pass, a few of them updated where behaviour was deliberately changed.
 
 ## Checklist
 

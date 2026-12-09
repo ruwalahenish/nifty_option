@@ -219,6 +219,8 @@ def get_news(token, keys, transport=None):
     seen = {}
     for items in data.values():
         for item in items or []:
+            if not isinstance(item, dict):
+                continue
             when, heading = _exchange_time(item.get("published_time")), str(item.get("heading") or "").strip()
             if when is not None and heading:
                 seen[heading] = max(when, seen.get(heading, when))

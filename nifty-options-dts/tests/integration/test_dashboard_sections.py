@@ -200,6 +200,28 @@ class SectionTests(SessionBase):
                 taken.append(cells[0])
         return section, taken
 
+    def test_the_news_fold_shows_tagged_headlines_without_a_sentiment_label(self):
+        items = [{"published": "2026-12-08T12:10:00+05:30", "age_minutes": 20, "importance": "HIGH", "phase": "market hours",
+                  "tags": ["policy"], "heading": "RBI cuts repo rate", "stale": False},
+                 {"published": "2026-12-07T18:00:00+05:30", "age_minutes": 1110, "importance": "LOW", "phase": "after close",
+                  "tags": [], "heading": "Quarterly results scheduled", "stale": True}]
+
+        def add(view):
+            view["news"] = items
+            view["direction"] = view.get("direction") or {"level": "NEUTRAL", "as_of": T1230.isoformat(), "coverage_pct": 50,
+                                                          "confidence": "LOW", "score": "0", "factors": []}
+        view, path = self.state_file(self.session())
+        add(view)
+        live_run.write_state(view, path)
+        html = live_ui.live_fragment(path, self.journals, now=T1230)
+        news = html[html.index("Headlines"):]
+        for text in ("RBI cuts repo rate", "20 min", "18 h", "policy", "(stale)", "1 fresh high-importance",
+                     "Not scored", "never as bullish or bearish"):
+            self.assertIn(text, news)
+        view["news"] = []
+        live_run.write_state(view, path)
+        self.assertIn("No headline has been received yet", live_ui.live_fragment(path, self.journals, now=T1230))
+
     def test_the_suggestion_names_the_strategy_to_take_and_marks_only_that_one(self):
         section, taken = self.suggestion()
         self.assertIn("Strategy suggestion: right now", section)

@@ -545,7 +545,32 @@ def _premarket_fold(doc):
     return fold("premarket", "Pre-market snapshot", inner, meta="collected %s" % _hhmmss(doc.get("collected_at")))
 
 
-def _market_direction_section(direction, premarket):
+NEWS_TONE = {"HIGH": "warn", "MEDIUM": "info", "LOW": "mute"}
+
+
+def _news_fold(items):
+    """Headlines with their age and keyword tag. Never a bullish or bearish label: nothing validates one."""
+    if not items:
+        return fold("news", "Headlines", "<p class=fine>No headline has been received yet, or none is recent. "
+                    "Headlines come from the largest index stocks only (the index has no feed) and are fetched every ten "
+                    "minutes.</p>", meta="none")
+    rows = []
+    for i in items:
+        age = i.get("age_minutes", 0)
+        rows.append([esc(str(i.get("published"))[11:16]), esc("%d min" % age if age < 120 else "%d h" % (age // 60)),
+                     badge(i.get("importance", "LOW"), NEWS_TONE.get(i.get("importance"), "mute")),
+                     esc(i.get("phase")), esc(", ".join(i.get("tags") or []) or "-"),
+                     esc(i.get("heading")) + (" <span class=mute>(stale)</span>" if i.get("stale") else "")])
+    high = sum(1 for i in items if i.get("importance") == "HIGH" and i.get("age_minutes", 999) <= 30)
+    inner = _table(["Published", "Age", "Importance", "When", "Tag", "Headline"], rows)
+    inner += ("<p class=fine>Not scored: a headline is shown with its age and a keyword tag (config/news_rules.json), never as "
+              "bullish or bearish. The time the event itself happened is not sent, and the headline may already be in the "
+              "price. Source: the vendor's news feed for the largest index stocks. A HIGH headline in the last 30 minutes "
+              "keeps the advice at NO TRADE.</p>")
+    return fold("news", "Headlines", inner, meta="%d, %d fresh high-importance" % (len(items), high))
+
+
+def _market_direction_section(direction, premarket, news=None):
     """The five-level reading with its evidence. A description of what is known, not a forecast."""
     if not direction:
         return ""
@@ -568,6 +593,7 @@ def _market_direction_section(direction, premarket):
     out.append(fold("direction-factors", "Every factor", _table(["Factor", "Vote", "Weight", "Detail"], rows, num=(2,)),
                     meta="%d factors" % len(rows)))
     out.append(_premarket_fold(premarket))
+    out.append(_news_fold(news))
     out.append("<p class=fine>%s</p></div></section>" % esc(direction.get("note")))
     return "".join(out)
 
@@ -738,6 +764,12 @@ def _advice_card(advice, paper_limits, moment, book=None, session=None, next_che
         if reasons:
             out.append("<p class=fine><b>At the last check</b></p><ul>%s</ul>" % "".join(
                 "<li>%s</li>" % esc(r.get("text")) for r in reasons[:4]))
+    floor, limit = advice.get("smallest_spread"), _dec(limits.get("risk_per_trade_inr"))
+    if floor and limit is not None and not usable and _dec(floor.get("risk_inr")) is not None and _dec(floor["risk_inr"]) > limit:
+        out.append("<p class=fine><b>Can any spread or condor fit your limit?</b> No. The smallest in the chain right now is the %s %s "
+                   "(expiry %s): it risks INR %s in the worst case, with costs and slippage, against your INR %s limit (out-of-the-money shorts, one strike wide, one lot). One "
+                   "lot is the smallest size, so while prices stay like this nothing can be suggested at this limit.</p>" % (esc(floor.get("strategy")), esc(floor.get("strikes")),
+                                                    esc(floor.get("expiry")), esc(floor.get("risk_inr")), esc(limit)))
     out.append(_advice_book(book))
     out.append(_scorecard_fold(advice.get("scorecard")))
     out.append("<p class=fine>%s</p><p class=fine>The <b>paper shadow book</b> further down (INR %s risk per trade) is "
@@ -838,7 +870,7 @@ def live_fragment(state_path, journal_dir=None, now=None):
                  "</section>" % _hhmmss((st.get("slots") or {}).get("first")))
     if advisory:
         body += panels_ui.overview_section(st)
-    body += _market_direction_section(st.get("direction"), st.get("premarket"))
+    body += _market_direction_section(st.get("direction"), st.get("premarket"), st.get("news"))
     if advisory:
         body += _range_section(st.get("expected_range"), _range_chart(st)) + _chain_section(st.get("chain_analysis"))
         body += panels_ui.risk_section(st) + panels_ui.past_days_section(_past_days(journal_dir))

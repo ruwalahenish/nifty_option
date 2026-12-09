@@ -92,7 +92,8 @@ class VoteTests(NoNetworkTestCase):
             self.assertEqual(got[key], 1, "%s: %s" % (key, r["factors"]))
         self.assertEqual(got["oi_walls"], 0)                                   # spot is between the walls
         self.assertEqual((r["level"], r["confidence"], r["stage"]), (D.STRONG_BULLISH, "HIGH", D.LIVE))
-        self.assertEqual(r["coverage_pct"], 100)
+        self.assertEqual(r["coverage_pct"], 92)                    # the EMA needs 23 candles and 12 exist
+        self.assertIsNone(got["ema"])
         self.assertEqual(r["score"], "0.96")                       # 22 of the 23 weight (the walls are neutral)
         self.assertTrue(any("VWAP" in line for line in r["invalidation"]))
         json.dumps(r)

@@ -16,6 +16,7 @@ India VIX, IV changes and scheduled events say how risky a day is, not which way
 import datetime
 from decimal import Decimal
 
+from .. import news as news_mod
 from ..chain import analysis as chain_analysis
 from ..context import market as context_mod
 from ..errors import DataNotAvailable
@@ -30,15 +31,17 @@ STRONG_BULLISH, BULLISH, NEUTRAL = "STRONG_BULLISH", "BULLISH", "NEUTRAL"
 BEARISH, STRONG_BEARISH, UNAVAILABLE = "BEARISH", "STRONG_BEARISH", "UNAVAILABLE"
 PRE_MARKET, OPENING, LIVE = "PRE_MARKET", "OPENING", "LIVE"
 OPENING_CANDLES = 3
-PRICE_FACTORS = ("vwap", "opening_range", "structure", "day_trend")
-TODAY_ONLY = ("opening_range", "structure", "day_trend", "volume")
+OPENING_RANGE_CANDLES = indicators.OPENING_RANGE_CANDLES
+PRICE_FACTORS = ("vwap", "ema", "opening_range", "structure", "day_trend")
+TODAY_ONLY = ("ema", "opening_range", "structure", "day_trend", "volume")
 PRE_MARKET_FACTORS = ("gap", "global", "previous_day")
 GLOBAL_NAMES = ("sp500", "us_tech_100", "dow_jones", "nikkei_225", "hang_seng")
 GLOBAL_MAX_AGE_DAYS = 4          # a weekend plus a holiday
 GIFT_MAX_AGE_HOURS = 12
 TITLES = {"gap": "Gap / GIFT NIFTY", "global": "Global markets", "previous_day": "Previous day",
           "day_levels": "Previous day's high and low", "vwap": "Future against its VWAP",
-          "opening_range": "Opening 15-minute range", "structure": "Highs and lows (15-minute)",
+          "ema": "EMA 20 (5-minute)", "opening_range": "Opening %d-minute range" % (OPENING_RANGE_CANDLES * 5),
+          "structure": "Highs and lows (15-minute)",
           "day_trend": "Today's trend", "volume": "Future volume", "futures_premium": "Future premium change",
           "oi_walls": "Largest open-interest strikes", "oi_change": "Open-interest additions", "pcr": "Put-call ratio"}
 NOTE = ("A weighted count of the evidence listed here. It is not a forecast and the score is not a probability. The "
@@ -128,14 +131,54 @@ def _vwap(d, p):
 
 
 def _opening_range(d, p):
-    cs = d["candles"]
-    if len(cs) <= OPENING_CANDLES - 1:
-        return None, "the first 15 minutes are not complete"
-    high, low = max(c.high for c in cs[:OPENING_CANDLES]), min(c.low for c in cs[:OPENING_CANDLES])
-    close = cs[-1].close
-    vote = 1 if close > high else -1 if close < low else 0
-    word = "above" if vote > 0 else "below" if vote < 0 else "inside"
-    return vote, "last close %s is %s the opening range %s - %s" % (_p(close), word, _p(low), _p(high))
+    """A breakout counts only as a 5-minute CLOSE beyond the range by the buffer, confirmed by volume, and not already
+    failed. A wick, a close inside, a close beyond both edges (a whipsaw), or a breakout without volume votes 0. A retest is
+    an entry-timing rule (the intraday setup), not a part of this reading."""
+    cs, n = d["candles"], OPENING_RANGE_CANDLES
+    if len(cs) < n:
+        return None, "the first %d minutes are not complete" % (n * 5)
+    high, low = max(c.high for c in cs[:n]), min(c.low for c in cs[:n])
+    buffer = p.opening_range_buffer_pct / 100
+    up, down = high * (1 + buffer), low * (1 - buffer)
+    range_text = "%s - %s" % (_p(low), _p(high))
+    close, after = cs[-1].close, cs[n:]
+    broke_up, broke_down = any(c.close > up for c in after), any(c.close < down for c in after)
+    if broke_up and broke_down:
+        return 0, "closes have been beyond both edges of the opening range %s: a whipsaw, not a breakout" % range_text
+    side = 1 if close > up else -1 if close < down else 0
+    if side == 0:
+        if broke_up or broke_down:
+            return 0, "last close %s is back inside the opening range %s after a breakout: it failed" % (_p(close), range_text)
+        return 0, "last close %s is inside the opening range %s" % (_p(close), range_text)
+    word = "above" if side > 0 else "below"
+    start = len(cs)                                         # the unbroken run of closes beyond the edge that ends now
+    while start - 1 >= n and (cs[start - 1].close > high if side > 0 else cs[start - 1].close < low):
+        start -= 1
+    bars = dict((b.start, b) for b in d["future_bars"] if b.volume is not None)
+    earlier = [bars[c.start].volume for c in cs[:start] if c.start in bars]
+    during = [bars[c.start].volume for c in cs[start:] if c.start in bars]
+    lead = "last close %s is %s the opening range %s" % (_p(close), word, range_text)
+    if len(earlier) < n or not during or sum(earlier) <= 0:
+        return 0, lead + ", but the future's volume cannot be checked: not confirmed"
+    ratio = Decimal(max(during)) / (Decimal(sum(earlier)) / len(earlier))
+    if ratio < p.volume_ratio:
+        return 0, lead + ", but volume was only %.2f times the earlier bars (needs %s): not confirmed" % (ratio, p.volume_ratio)
+    return side, lead + ", on %.2f times the earlier volume" % ratio
+
+
+def _ema(d, p):
+    closes = [c.close for c in d["candles"]]
+    need = indicators.EMA_PERIOD + indicators.EMA_SLOPE_CANDLES
+    if len(closes) < need:
+        return None, "the 20-candle EMA needs %d completed 5-minute candles today and %d exist" % (need, len(closes))
+    series = indicators.ema(closes)
+    now, before = series[-1], series[-1 - indicators.EMA_SLOPE_CANDLES]
+    slope = (now / before - 1) * 100
+    close = closes[-1]
+    vote = 1 if close > now and slope >= p.ema_slope_pct else -1 if close < now and slope <= -p.ema_slope_pct else 0
+    side = "above" if close > now else "below" if close < now else "on"
+    return vote, "last close %s is %s its 20-candle EMA %s, which moved %+.3f%% over the last %d candles" % (
+        _p(close), side, _p(now), slope, indicators.EMA_SLOPE_CANDLES)
 
 
 def _structure(d, p):
@@ -241,7 +284,7 @@ def _pcr(d, p):
 
 
 JUDGES = {"gap": _gap, "global": _global, "previous_day": _previous_day, "day_levels": _day_levels, "vwap": _vwap,
-          "opening_range": _opening_range, "structure": _structure, "day_trend": _day_trend, "volume": _volume,
+          "ema": _ema, "opening_range": _opening_range, "structure": _structure, "day_trend": _day_trend, "volume": _volume,
           "futures_premium": _futures_premium, "oi_walls": _oi_walls, "oi_change": _oi_change, "pcr": _pcr}
 
 
@@ -270,7 +313,7 @@ def _invalidation(d, level):
     """What would show this reading to be wrong, as levels that can be watched."""
     up, down = level in (BULLISH, STRONG_BULLISH), level in (BEARISH, STRONG_BEARISH)
     cs, f, prev, a = d["candles"], d["future"], d["previous"], d["analysis"]
-    opening = cs[:OPENING_CANDLES] if len(cs) >= OPENING_CANDLES else []
+    opening = cs[:OPENING_RANGE_CANDLES] if len(cs) >= OPENING_RANGE_CANDLES else []
     out = []
     if up or down:
         word = "below" if up else "above"
@@ -323,6 +366,8 @@ def evaluate(as_of, p, candles=(), analysis=None, regime_label=None, chain=None,
     score = Decimal(net) / weight if weight else Decimal(0)
     agreement = Decimal(abs(net)) / cast if cast else Decimal(0)
 
+    crossings = indicators.vwap_crossings(bars, p.vwap_cross_window)
+    choppy = crossings >= p.vwap_cross_limit                # price keeps changing side of VWAP: no clean direction
     if coverage < p.min_coverage or not weight:
         level = UNAVAILABLE
     elif abs(score) < p.level_score:
@@ -330,7 +375,7 @@ def evaluate(as_of, p, candles=(), analysis=None, regime_label=None, chain=None,
     else:
         sign = 1 if score > 0 else -1
         agreeing = sum(1 for f in judged if f["key"] in PRICE_FACTORS and f["vote"] == sign)
-        strong = stage == LIVE and abs(score) >= p.strong_score and agreeing >= 2
+        strong = stage == LIVE and abs(score) >= p.strong_score and agreeing >= 2 and not choppy
         level = ((STRONG_BULLISH if strong else BULLISH) if sign > 0 else (STRONG_BEARISH if strong else BEARISH))
 
     if stage != LIVE or level == UNAVAILABLE:
@@ -344,6 +389,11 @@ def evaluate(as_of, p, candles=(), analysis=None, regime_label=None, chain=None,
     else:
         confidence = "LOW"
 
+    if choppy and level in (BULLISH, BEARISH, STRONG_BULLISH, STRONG_BEARISH):
+        confidence = "LOW"
+
+    flags = news_mod.fresh_high(context.news, as_of, int(p.news_fresh_minutes))
+
     def say(wanted_votes):
         return ["%s: %s" % (f["name"], f["detail"]) for f in judged if f["vote"] in wanted_votes]
     lean = 1 if level in (BULLISH, STRONG_BULLISH) else -1 if level in (BEARISH, STRONG_BEARISH) else 0
@@ -354,8 +404,15 @@ def evaluate(as_of, p, candles=(), analysis=None, regime_label=None, chain=None,
             "conflicting": (say((-lean,)) if lean else say((1, -1))) if level != UNAVAILABLE else [],
             "neutral": say((0,)) if lean else [],
             "unavailable": ["%s: %s" % (f["name"], f["detail"]) for f in factors if f["vote"] is None],
-            "cautions": _cautions(d, p, context_mod.current(context.vix, as_of), events),
-            "invalidation": _invalidation(d, level), "note": NOTE, "thresholds_fingerprint": p.fingerprint}
+            "cautions": _cautions(d, p, context_mod.current(context.vix, as_of), events) + (
+                ["Price has changed side of the day's VWAP %d times in the last %d bars: no clean direction, so the "
+                 "reading is capped at moderate strength with low confidence." % (crossings, int(p.vwap_cross_window))]
+                if choppy else []) + [
+                "High-importance headline at %s: %s. Headlines are not scored; read it before acting." % (
+                    i["published"][11:16], i["heading"]) for i in flags],
+            "news_flags": [{"heading": i["heading"], "published": i["published"], "tags": i["tags"]} for i in flags],
+            "invalidation": _invalidation(d, level), "vwap_crossings": crossings, "note": NOTE,
+            "thresholds_fingerprint": p.fingerprint}
 
 
 def at(provider, ctx, as_of):
@@ -383,6 +440,7 @@ def summary(direction):
     if direction is None:
         return None
     out = {k: direction[k] for k in ("level", "score", "confidence", "stage", "coverage_pct", "invalidation")}
+    out["news_flags"] = len(direction.get("news_flags") or ())
     out["votes"] = {f["key"]: f["vote"] for f in direction["factors"]}
     return out
 

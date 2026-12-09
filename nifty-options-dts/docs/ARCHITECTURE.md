@@ -52,7 +52,7 @@ Upstox (HTTPS GET, read-only token)
 
 | Path | Content |
 |---|---|
-| `data/recordings/<date>/` | `chain.csv`, `candles.csv`, `context.csv`, `daily.csv`, `future_candles.csv`, `premarket.json` |
+| `data/recordings/<date>/` | `chain.csv`, `candles.csv`, `context.csv`, `daily.csv`, `future_candles.csv`, `premarket.json`, `postmarket.json`, `news.json` |
 | `trader/journal/live_<date>.jsonl` | decisions, advice and the shadow book |
 | `trader/journal/advicebook_<date>.jsonl` | the book that follows the advice |
 | `trader/history/history_real.jsonl` | one row per day (the newest row of a day wins) |

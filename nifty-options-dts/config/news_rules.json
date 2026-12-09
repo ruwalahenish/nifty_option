@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "kind": "NEWS_RULES",
+  "description": "How headlines are TAGGED. Not scored: nothing here says whether a headline is bullish or bearish, because a headline's effect on price is not known and has not been validated. A headline is HIGH importance when it contains a word from `high` (a policy, geopolitical or market-stress word), MEDIUM when it contains one from `medium`, else LOW. A word ending in * matches any ending. A fresh HIGH headline (how long is `news_fresh_minutes` in direction_thresholds.json) adds a caution and keeps the advice at NO TRADE. These words are OUR choice; edit them freely, then restart the runner.",
+  "values": {
+    "stale_hours": 24,
+    "high": {
+      "policy": ["rbi", "reserve bank", "repo rate", "mpc", "monetary policy", "rate cut*", "rate hike*", "interest rate*", "sebi", "union budget", "tariff*", "gst council", "fomc", "fed", "federal reserve"],
+      "geopolitical": ["war", "ceasefire", "missile*", "attack*", "sanction*", "escalat*", "invasion", "terror*"],
+      "market stress": ["circuit breaker*", "trading halt", "market crash*", "crash*", "plung*", "tumbl*", "bloodbath", "black swan", "panic"]
+    },
+    "medium": {
+      "company": ["result*", "earnings", "profit", "loss", "order win*", "block deal*", "downgrade*", "upgrade*", "stake", "merger*", "acquisition*", "guidance"],
+      "macro": ["inflation", "cpi", "wpi", "gdp", "iip", "fii", "dii", "crude", "dollar", "rupee"]
+    }
+  }
+}

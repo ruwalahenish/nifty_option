@@ -1,4 +1,4 @@
-"""Average true range on daily candles, and 15-minute bars built from 5-minute ones.
+"""Average true range on daily candles, 15-minute bars built from 5-minute ones, EMA, running VWAP and its crossings.
 
 ATR is Wilder's: the first value is the plain average of the first n true ranges, then
 ATR = (previous ATR x (n - 1) + true range) / n. A true range needs the previous close, so n + 1 candles are needed.
@@ -9,6 +9,9 @@ from decimal import Decimal
 from ..data.models import Candle
 
 ATR_PERIODS = (5, 10, 14)
+OPENING_RANGE_CANDLES = 6          # 30 minutes of 5-minute candles: the ONE opening-range length (direction, selector, ORB setup)
+EMA_PERIOD = 20
+EMA_SLOPE_CANDLES = 3
 
 
 def true_ranges(candles):
@@ -25,6 +28,45 @@ def atr(candles, n):
     for tr in ranges[n:]:
         value = (value * (n - 1) + tr) / n
     return value
+
+
+def ema(values, period=EMA_PERIOD):
+    """Exponential moving average of `values` (oldest first), the same length: None until `period` values exist. It is seeded
+    with the plain average of the first `period` values, then ema = value x k + previous x (1 - k) with k = 2 / (period + 1).
+    Only the values given are used, so with one day's candles the first figure is the 20th candle of the day."""
+    out = [None] * len(values)
+    if len(values) < period:
+        return out
+    k = Decimal(2) / (period + 1)
+    current = sum(values[:period], Decimal(0)) / period
+    out[period - 1] = current
+    for i in range(period, len(values)):
+        current = values[i] * k + current * (1 - k)
+        out[i] = current
+    return out
+
+
+def running_vwap(bars):
+    """The volume-weighted average of the typical price (high + low + close) / 3 from the first bar of the session up to
+    each bar, so it starts afresh every day. None where no volume has been seen yet or a bar has no volume."""
+    out, money, volume = [], Decimal(0), 0
+    for b in bars:
+        if b.volume is None:
+            out.append(None)
+            continue
+        money += (b.high + b.low + b.close) / 3 * b.volume
+        volume += b.volume
+        out.append(money / volume if volume else None)
+    return out
+
+
+def vwap_crossings(bars, window):
+    """How many times the close changed side of the running VWAP over the last `window` bars (a close on it is skipped)."""
+    sides = []
+    for b, v in list(zip(bars, running_vwap(bars)))[-int(window):]:
+        if v is not None and b.close != v:
+            sides.append(1 if b.close > v else -1)
+    return sum(1 for a, b in zip(sides, sides[1:]) if a != b)
 
 
 def fifteen_minute_bars(candles, session_open):

@@ -5,6 +5,7 @@ import os
 from decimal import Decimal as Dec
 
 from nifty_core import pipeline
+from nifty_core.advisory import advice as A
 from nifty_core.errors import ConfigError
 from nifty_core.journal import journal as J
 from nifty_core.live_session import LiveSession
@@ -83,6 +84,28 @@ class AdviceTests(Base):
         self.assertGreater(Dec(advice[0]["cheapest_setup_risk_inr"]), Dec("100"))
         self.assertEqual(r.entries, 1)
 
+    def test_the_smallest_spread_in_the_chain_is_reported_as_a_floor_under_every_setup(self):
+        _, advice = self.run_slots(tight_cfg(), slots=1)
+        floor = advice[0]["smallest_spread"]
+        self.assertEqual((floor["strategy"], floor["strikes"]), ("Iron Condor", "24900 / 24850 and 25150 / 25200"))
+        gross = (Dec(50) - Dec(floor["credit_points"])) * 65        # one lot of 65, wings 50 wide, before costs
+        self.assertEqual(gross, Dec("1163.50"))
+        self.assertGreater(Dec(floor["risk_inr"]), gross)                                       # costs and slippage come on top
+        self.assertEqual(Dec(floor["risk_inr"]), Dec(advice[0]["cheapest_setup_risk_inr"]))     # the selector found the same one
+        self.assertGreater(Dec(floor["risk_inr"]), tight_cfg().risk_per_trade_inr)
+        json.dumps(floor)
+
+    def test_the_floor_never_counts_a_short_option_closer_to_the_spot_than_the_selector_allows(self):
+        provider = sc.provider("sideways")
+        chain = provider.get_option_chain(as_of=T1230)
+        floor = A.smallest_spread(chain, advisory_ctx(), T1230)
+        shorts = [Dec(s) for s in (floor["strikes"].replace(" and ", " / ").split(" / ")[0::2])]
+        gap = chain.spot * Dec(str(advisory_ctx().selector_params.condor_short_distance_pct)) / 100
+        self.assertLessEqual(shorts[0], chain.spot - gap)           # the short put is as far below the spot as a condor needs
+        self.assertGreaterEqual(shorts[-1], chain.spot + gap)       # and the short call as far above it
+        wide = A.smallest_spread(chain, advisory_ctx(), T1230, reach=0)
+        self.assertIsNone(wide)                                     # nothing lies within no distance of the spot
+
     def test_unusable_data_gives_no_trade_with_the_reason(self):
         _, advice = self.run_slots(big_cfg(), slots=1, skip="the feed is frozen")
         self.assertEqual((advice[0]["status"], advice[0]["reasons"][0]["text"]), ("NO_TRADE", "the feed is frozen"))
@@ -114,6 +137,15 @@ class AdvicePageTests(Base):
         self.assertIn("paper shadow book", html)
         self.assertIn("your limit is INR 100.00", html)
         self.assertIn("Both strategies", html)
+
+    def test_when_no_spread_can_fit_the_limit_the_page_says_so_with_the_smallest_one(self):
+        view, html = self.page(tight_cfg())
+        floor = view["advice"]["smallest_spread"]
+        self.assertIn("Can any spread or condor fit your limit?", html)
+        self.assertIn("%s %s" % (floor["strategy"], floor["strikes"]), html)
+        self.assertIn("INR %s in the worst case" % floor["risk_inr"], html)
+        _, enough = self.page(big_cfg())
+        self.assertNotIn("Can any spread or condor fit your limit?", enough)
 
     def test_old_prices_are_marked_as_expired(self):
         view, html = self.page(big_cfg())

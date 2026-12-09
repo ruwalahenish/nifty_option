@@ -18,6 +18,7 @@ import datetime
 from collections import deque
 from decimal import Decimal
 
+from . import news as news_mod
 from . import pipeline
 from .advisory import calculator
 from .chain import analysis as chain_analysis
@@ -322,6 +323,15 @@ class LiveSession(object):
             out.append("advice book: its simulated position was closed")
         self._journal_marks(now, self.book)
 
+    def _news_view(self, now):
+        """The headlines received by `now`, newest first, each with its age and the part of the day it came out in."""
+        held = news_mod.visible(self._inner.scenario.context.news, now)
+        session = self.ctx.calendar.session(now.date())
+        if not held or session is None:
+            return []
+        opened, closed = ist_datetime(session.date, session.open), ist_datetime(session.date, session.close)
+        return [news_mod.describe(i, now, opened, closed) for i in held[:12]]
+
     def _market_session(self, now):
         """NOT OPEN YET, OPEN or CLOSED for the session day, from the exchange calendar."""
         try:
@@ -444,7 +454,7 @@ class LiveSession(object):
             "market": None, "last_decision": None, "pending_tickets": [], "open_positions": [], "closed_trades": [],
             "totals": None, "curve": self._curve, "events": list(self._events), "spot_series": [], "candle_closes": [],
             "levels": None, "chain_view": None, "advice": None, "expected_range": None, "chain_analysis": None,
-            "direction": None, "premarket": None, "advice_book": None, "market_session": self._market_session(now),
+            "direction": None, "premarket": None, "news": None, "advice_book": None, "market_session": self._market_session(now),
             "real_limits": None if self.advice_cfg is None else calculator.limits_from(
                 self.advice_cfg, None if self.book is None else self.book.mgr, self.book_week_loss)}
         chain = None
@@ -456,6 +466,7 @@ class LiveSession(object):
         if self._inner is not None:                             # also before the open, when there is no chain yet
             view["direction"] = direction_engine.at(self._inner, self.ctx, now)
             view["premarket"] = context_mod.premarket_at(self._inner.scenario.context, now)
+            view["news"] = self._news_view(now)
         if chain is not None:
             bars = self._bars(now)
             view["spot_series"] = self._spots

@@ -15,6 +15,7 @@ old the value itself is. A scenario without the section has an empty context; no
 import datetime
 from collections import namedtuple
 
+from .. import news as news_mod
 from ..data.models import Candle, aware, money
 from ..errors import DataValidationError
 
@@ -22,7 +23,7 @@ MAX_AGE_SECONDS = 300            # an observation older than this is not "curren
 
 Observation = namedtuple("Observation", "time value vwap exchange_time prev_close", defaults=(None,))
 Daily = namedtuple("Daily", "date open high low close")
-MarketContext = namedtuple("MarketContext", "vix future daily future_bars premarket", defaults=((), None))
+MarketContext = namedtuple("MarketContext", "vix future daily future_bars premarket news", defaults=((), None, ()))
 EMPTY = MarketContext((), (), ())
 
 
@@ -66,7 +67,7 @@ def parse(section, day):
             raise DataValidationError("CANDLE_ORDER", "context.daily must be in increasing date order")
         daily.append(Daily(date, o, h, l, c))
     return MarketContext(_series(section.get("vix"), "vix"), _series(section.get("future"), "future"), tuple(daily),
-                         _bars(section.get("future_bars"), day), _premarket(section.get("premarket")))
+                         _bars(section.get("future_bars"), day), _premarket(section.get("premarket")), _news(section.get("news")))
 
 
 def _bars(rows, day):
@@ -80,6 +81,13 @@ def _bars(rows, day):
             raise DataValidationError("CANDLE_ORDER", "context.future_bars must be in increasing time order")
         out.append(Candle(start, 5, row.get("open"), row.get("high"), row.get("low"), row.get("close"), row.get("volume")))
     return tuple(out)
+
+
+def _news(rows):
+    try:
+        return news_mod.parse(rows)
+    except ValueError as e:
+        raise DataValidationError("BAD_SCHEMA", str(e))
 
 
 def _premarket(doc):

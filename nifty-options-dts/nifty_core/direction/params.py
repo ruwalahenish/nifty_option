@@ -10,12 +10,13 @@ from ..versioned import ROOT, load_json
 
 DEFAULT_PATH = os.path.join(ROOT, "config", "direction_thresholds.json")
 
-FACTORS = ("gap", "global", "previous_day", "day_levels", "vwap", "opening_range", "structure", "day_trend", "volume",
+FACTORS = ("gap", "global", "previous_day", "day_levels", "vwap", "ema", "opening_range", "structure", "day_trend", "volume",
            "futures_premium", "oi_walls", "oi_change", "pcr")
 NUMBER_FIELDS = ("gap_pct", "global_move_pct", "previous_day_close_high", "previous_day_close_low", "vwap_band_pct",
                  "volume_ratio", "premium_change_pct", "oi_change_ratio", "pcr_high", "pcr_low", "vix_jump_pct",
                  "iv_jump_points", "level_score", "strong_score", "min_coverage", "high_agreement",
-                 "moderate_agreement", "flat_day_pct")
+                 "moderate_agreement", "flat_day_pct", "opening_range_buffer_pct", "ema_slope_pct", "vwap_cross_limit",
+                 "vwap_cross_window", "news_fresh_minutes")
 WEIGHT_FIELDS = tuple("weight_" + f for f in FACTORS)
 FIELDS = NUMBER_FIELDS + WEIGHT_FIELDS
 DirectionParams = namedtuple("DirectionParams", FIELDS + ("fingerprint",))

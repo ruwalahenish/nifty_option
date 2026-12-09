@@ -36,6 +36,7 @@ if PROJECT not in sys.path:
 from nifty_core import config as config_mod                                    # noqa: E402
 from nifty_core.chain import analysis as chain_analysis                        # noqa: E402
 from nifty_core.context import market as market_context                        # noqa: E402
+from nifty_core import news as news_mod                                        # noqa: E402
 from nifty_core import pipeline                                                # noqa: E402
 from nifty_core.data.fixture_provider import load_scenario_file, parse_scenario   # noqa: E402
 from nifty_core.errors import JournalError, NiftyError                                       # noqa: E402
@@ -449,7 +450,11 @@ def run_live(a):
     recent = collections.deque(maxlen=KEEP_CHAINS)
     spot_log = collections.deque(maxlen=SPOT_LOG_POINTS)         # (time, spot) per snapshot: an independent price for the candle guard
     guard = candle_guard.CandleGuard()
-    context = context_recorder.ContextRecorder(token, out_dir, day)
+    try:
+        news_rules = news_mod.load_rules()
+    except NiftyError as e:
+        sys.exit("refused: %s" % e)
+    context = context_recorder.ContextRecorder(token, out_dir, day, news_rules=news_rules)
     context.start()
     session = ctx.calendar.session(day)
     if session is not None:                       # the day's global markets and GIFT NIFTY, for the direction reading
@@ -533,6 +538,7 @@ def run_live(a):
     if runner.session.runner is not None and runner.session.runner.pm.active() and t.time() < recorder.CLOSE:
         print("WARNING: a paper position is still open and is no longer being managed.")
     runner.finish(t)
+    context.refresh_news(recorder.now_ist(), force=True)          # the closing headlines, kept for the next session
     save_history(day, a.journal_dir, out_dir, ctx)
     if server is not None:
         print("The dashboard stays up. Ctrl+C to quit.")

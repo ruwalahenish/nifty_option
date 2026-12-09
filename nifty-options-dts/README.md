@@ -60,7 +60,8 @@ Scenarios are the fixture names in `tests/fixtures/scenarios` (or a path). See [
 
 **Before the market opens:** `python -m nifty_live.premarket` prints global markets, GIFT NIFTY, yesterday, FII / DII,
 headlines and a provisional direction (read-only). During the day the live page shows the direction, the option-chain
-analysis and a scorecard; see [docs/LIVE_PAPER.md](docs/LIVE_PAPER.md).
+analysis and a scorecard; see [docs/LIVE_PAPER.md](docs/LIVE_PAPER.md). After the close, `python -m nifty_live.premarket
+--after-close` prints today's flows, headlines since the close and tomorrow's events.
 
 **After the market closes:** `python -m tools.history show` compares each day's reading, expected range and recommendation
 with what happened, and `python -m tools.history fill` records the prices you really traded at.

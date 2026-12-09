@@ -12,6 +12,7 @@ from collections import namedtuple
 from decimal import Decimal
 
 from ..errors import DataNotAvailable
+from ..indicators.core import OPENING_RANGE_CANDLES
 from ..market.ist import ist_datetime, to_ist
 
 TRENDING_BULLISH, TRENDING_BEARISH, RANGE_BOUND, UNCLEAR = "TRENDING_BULLISH", "TRENDING_BEARISH", "RANGE_BOUND", "UNCLEAR"
@@ -48,7 +49,7 @@ def _pivots(cs):
     return highs, lows
 
 
-def analyse(candles, as_of, p, opening_range_candles=6):
+def analyse(candles, as_of, p, opening_range_candles=OPENING_RANGE_CANDLES):
     """MarketAnalysis at as_of, or None when fewer than `min_candles` have completed."""
     as_of = to_ist(as_of)
     cs = [c for c in candles if c.end <= as_of]

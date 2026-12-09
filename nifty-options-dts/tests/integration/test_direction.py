@@ -173,6 +173,35 @@ class PreMarketTests(NoNetworkTestCase):
         self.assertEqual([n["heading"] for n in doc["news"]], ["New"])        # once, and only the recent one
         self.assertEqual(premarket.load(self.dir), doc)
 
+    def test_the_post_market_report_has_todays_flows_the_headlines_since_the_close_and_tomorrows_events(self):
+        events = os.path.join(self.dir, "events.json")
+        with open(events, "w", encoding="utf-8") as fh:
+            json.dump({"schema_version": 1, "kind": "EVENT_CALENDAR", "reviewed_through": "2026-12-31", "reviewed_on": "2026-12-01",
+                       "events": [{"date": "2026-12-09", "name": "US CPI", "impact": "MEDIUM"},
+                                  {"date": "2026-12-09", "name": "Fed decision", "impact": "HIGH"}]}, fh)
+
+        def after(url, headers, timeout):
+            if "/news" in url:
+                held = [("Before close", "2026-12-08 12:00"), ("After close", "2026-12-08 16:10")]
+                data = {"a": [{"heading": h, "published_time": int(parse_ist(t).timestamp() * 1000)} for h, t in held]}
+                return 200, json.dumps({"status": "success", "data": data}).encode()
+            if "/market/" in url and "INDEX_FUTURES" not in url:
+                stamp = int(parse_ist("2026-12-08 00:00").timestamp() * 1000)
+                row = {"time_stamp": stamp, "buy_amount": 300.0, "sell_amount": 100.0}
+                return 200, json.dumps({"status": "success", "data": {"NSE_EQ|CASH": [row]}}).encode()
+            return vendor(url, headers, timeout)
+        with self.assertRaises(SystemExit):                                     # before the close it refuses
+            premarket.postmarket(TOKEN, self.dir, parse_ist("2026-12-08 14:00"), events, after)
+        text, doc = premarket.postmarket(TOKEN, self.dir, parse_ist("2026-12-08 16:30"), events, after)
+        for part in ("POST-MARKET REPORT", "close was 15:40", "FII cash: net +200 crore on 2026-12-08",
+                     "Next trading day 2026-12-09: Fed decision (HIGH), US CPI (MEDIUM)", "After close"):
+            self.assertIn(part, text)
+        self.assertNotIn("Before close", text)
+        self.assertNotIn("not published yet", text)
+        self.assertNotIn(TOKEN, text + json.dumps(doc))
+        self.assertTrue(os.path.exists(os.path.join(self.dir, "postmarket.json")))
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "premarket.json")))   # the pre-market snapshot is untouched
+
     def test_a_snapshot_from_before_the_open_is_kept(self):
         first = premarket.ensure(TOKEN, self.dir, parse_ist("2026-12-08 08:45"), datetime.time(9, 15), vendor)
         later = premarket.ensure(TOKEN, self.dir, parse_ist("2026-12-08 11:00"), datetime.time(9, 15), vendor)

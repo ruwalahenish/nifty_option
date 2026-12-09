@@ -92,7 +92,8 @@ They are in `config/direction_thresholds.json`.
 | Previous day | 1 | closed up, in the top third of its range |
 | Previous day's high and low | 2 | spot above the previous high |
 | Future against its day VWAP | 3 | 0.05% or more above it |
-| Opening 15-minute range | 3 | last 5-minute close above it |
+| EMA 20 of today's 5-minute closes | 2 | last close above it and the EMA up 0.02% or more over 3 candles (needs 23 candles: first judged at 11:10) |
+| Opening 30-minute range | 3 | a 5-minute **close** above it by 0.03%, on volume 1.2 times the earlier bars, not already failed |
 | Highs and lows of the last three 15-minute bars | 3 | both rising |
 | Today's trend (the selector and regime classifiers) | 3 | either reads bullish and neither bearish |
 | Future volume | 2 | last 15 minutes 1.2 times the day's average, price up |
@@ -102,14 +103,28 @@ They are in `config/direction_thresholds.json`.
 | Put-call ratio (open interest) | 1 | above 1.2 |
 
 - The three open-interest factors count only when price is on the same side of today's open.
+- **Opening range.** One length everywhere (30 minutes, 6 candles: direction, selector levels and the intraday setup). A wick, a
+  close inside the buffer, a close beyond both edges (a whipsaw), a breakout that came back inside, or a breakout without
+  volume votes 0. A retest is an entry-timing rule of the `intraday` profile, not part of this reading. The index has no
+  volume, so volume is the NIFTY future's. The baseline is the mean of the earlier bars of the same day, which the heavy
+  opening bars inflate: a known weakness (see `AUDIT_2026-12-09.md`, AUD-07).
+- **EMA 20** is computed from today's candles only (seeded with the average of the first 20), so it starts at the 20th candle
+  and is judged from the 23rd. The previous session's candles are not used.
+- **VWAP crossings.** If the future's close changed side of its running VWAP 3 or more times in the last 12 bars, a bullish or
+  bearish reading is capped at "not strong" with confidence LOW, and a caution says so. This is the "choppy day" check.
 - Before 09:30 the reading is provisional with confidence LOW. "Strong" also needs two of today's price factors to agree,
   so a gap alone never produces it.
 - India VIX, IV changes and scheduled events are shown as cautions: they say how large moves may be, not which way.
-- News headlines and FII / DII activity are shown, not scored.
+- **News is tagged, never scored.** Headlines (largest index stocks only; the vendor has no index feed) are fetched every ten
+  minutes and tagged by keyword (`config/news_rules.json`) with their age and whether they came out before, during or after
+  the session. A HIGH-importance headline in the last 30 minutes keeps the advice at NO TRADE until it is older; nothing
+  reads a headline as bullish or bearish. The event's own time is not sent, and it may already be in the price. FII / DII
+  activity is shown, not scored.
 
 **What it changes.** In the `advisory` profile (`advice_direction_must_agree`), advice is NO TRADE when a bull put goes
-against a bearish reading, a bear call against a bullish one, a condor against a strong reading, or when the direction is
-unavailable. It can only block a trade, never create one. The paper shadow book is not blocked; each of its decisions
+against a bearish reading, a bear call against a bullish one, a condor against a strong reading, a credit spread when the
+future's VWAP and the EMA 20 are both against it, a condor after a confirmed opening-range breakout, or when the direction
+is unavailable. It can only block a trade, never create one. The paper shadow book is not blocked; each of its decisions
 records the direction and `direction_agrees`, so the rule can be judged on evidence later.
 
 ## Scorecard
@@ -194,6 +209,16 @@ Run it before 09:15. It prints GIFT NIFTY, India VIX, global indices, the previo
 index stocks, today's events and a provisional direction, and saves `data/recordings/<date>/premarket.json`. A snapshot
 taken before the open is not overwritten later. If you do not run it, the live runner takes one when it starts. FII / DII
 amounts are read as rupees crore from their size; the service's documentation says INR.
+
+## Post-market report
+
+```
+python -m nifty_live.premarket --after-close
+```
+
+Run it after 15:40. It prints the closing India VIX and GIFT NIFTY, today's FII / DII figures (published after the close;
+it says so when they are not out yet), headlines since the close and the next trading day's events, and saves
+`data/recordings/<date>/postmarket.json`. It refuses before the close. It describes; it does not forecast.
 
 ## Before the first run of a week: scheduled events
 

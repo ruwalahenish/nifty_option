@@ -49,6 +49,7 @@ Errors are `{"error": "..."}` with status 404 (nothing to show, or unknown path)
 |---|---|
 | `python -m nifty_live.live_run --config my_real_config.json --dashboard` | the live paper session |
 | `python -m nifty_live.premarket` | pre-market report |
+| `python -m nifty_live.premarket --after-close` | post-market report |
 | `python -m tools.events` | review the events calendar |
 | `python -m tools.history build / show / fill / void` | day rows and your fills |
 | `python -m tools.report daily / weekly / analysis` | paper reports; the recorded A to E analysis |

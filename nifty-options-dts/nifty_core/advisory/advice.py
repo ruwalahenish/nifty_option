@@ -14,6 +14,9 @@ import datetime
 from decimal import Decimal
 
 from ..chain import analysis as chain_analysis
+from ..data.models import OptionContract
+from ..errors import NiftyError
+from ..instruments.leg import BUY, SELL
 from ..direction import engine as direction_engine
 from ..risk import engine as risk_engine
 from ..risk import ledger as ledger_mod
@@ -45,7 +48,88 @@ def direction_veto(kind, direction):
     if direction_engine.against(lean, level):
         return "AGAINST_DIRECTION", "%s goes against the market direction, which is %s (score %s)" % (
             selector_engine.KIND_TITLES[kind], level.replace("_", " ").lower(), direction["score"])
+    votes = dict((f["key"], f["vote"]) for f in direction.get("factors", ()))
+    if lean:                                         # the two price-side indicators must not both be against the spread
+        opposite = -1 if lean == "BULL" else 1
+        if votes.get("vwap") == opposite and votes.get("ema") == opposite:
+            return "PRICE_AGAINST_SPREAD", "%s: the future is on the wrong side of its VWAP and price is on the wrong side " \
+                "of its rising or falling EMA 20" % selector_engine.KIND_TITLES[kind]
+    elif votes.get("opening_range") in (1, -1):      # a condor wants a range, and a confirmed breakout says there is none
+        return "OPENING_RANGE_BROKEN", "Iron Condor: price has broken out of the opening range on volume, so this is not a " \
+            "range day"
     return None
+
+
+def smallest_spread(chain, ctx, t, reach=600):
+    """The credit structure with the smallest worst case in the chain, ignoring every market rule except how far the short
+    options must be from the spot (the selector's own minimum: a near or in-the-money short has a small worst case only
+    because it all but surely reaches it): a floor under what a one-strike-wide bull put, bear call or iron condor could
+    risk now (sell at the bid, buy at the ask, costs and slippage included). It says whether the risk limit can be met at
+    all by the structures this system offers. {"risk_inr", ...} or None when nothing can be priced."""
+    day, mode = t.date(), ctx.data_mode
+    try:
+        interval = Decimal(str(ctx.specs.strike_interval(day, mode).value))
+    except NiftyError:
+        return None
+    expiries = [e for e in chain.expiries() if (e - day).days >= ctx.strategy_params.min_days_to_expiry]
+    if not expiries:
+        return None
+    expiry, lots = expiries[0], ctx.strategy_params.candidate_lots
+    spot = chain.spot
+    spread_gap = spot * Decimal(str(ctx.selector_params.credit_short_distance_pct)) / 100
+    condor_gap = spot * Decimal(str(ctx.selector_params.condor_short_distance_pct)) / 100
+
+    def build(kind, pairs):
+        legs = [structures.priced_leg(chain, OptionContract("NIFTY", expiry, strike, option), side, lots, ctx.specs, mode)
+                for strike, option, side in pairs]
+        built = structures.CreditStructure.create(kind, legs, ctx.specs, day, mode)
+        risk, _ = built.defined_risk_inr(ctx.cost_engine, ctx.cfg.slippage_points_per_leg, day)
+        return built, risk
+
+    sides = {structures.KIND_BULL_PUT: [], structures.KIND_BEAR_CALL: []}
+    for strike in sorted({q.contract.strike for q in chain.for_expiry(expiry)}):
+        if abs(strike - chain.spot) > reach:
+            continue
+        for kind, option, step in ((structures.KIND_BULL_PUT, "PE", -interval), (structures.KIND_BEAR_CALL, "CE", interval)):
+            if (strike > spot - spread_gap) if option == "PE" else (strike < spot + spread_gap):
+                continue                                   # the short must be as far out as the selector requires
+            try:
+                built, risk = build(kind, [(strike, option, SELL), (strike + step, option, BUY)])
+            except NiftyError:
+                continue
+            if built.net_credit_points > 0:
+                sides[kind].append((risk, built, strike, step))
+    found = [(risk, selector_engine.KIND_TITLES[kind], "%s / %s" % (strike, strike + step), built.net_credit_points)
+             for kind, rows in sides.items() for risk, built, strike, step in rows]
+    best_puts = sorted((r for r in sides[structures.KIND_BULL_PUT] if r[2] <= spot - condor_gap),
+                       key=lambda r: -r[1].net_credit_points)[:4]
+    best_calls = sorted((r for r in sides[structures.KIND_BEAR_CALL] if r[2] >= spot + condor_gap),
+                        key=lambda r: -r[1].net_credit_points)[:4]
+    for _, put, put_strike, put_step in best_puts:
+        for _, call, call_strike, call_step in best_calls:
+            try:
+                built, risk = build(structures.KIND_IRON_CONDOR, [
+                    (call_strike, "CE", SELL), (call_strike + call_step, "CE", BUY),
+                    (put_strike, "PE", SELL), (put_strike + put_step, "PE", BUY)])
+            except NiftyError:
+                continue
+            found.append((risk, selector_engine.KIND_TITLES[structures.KIND_IRON_CONDOR],
+                          "%s / %s and %s / %s" % (put_strike, put_strike + put_step, call_strike, call_strike + call_step),
+                          built.net_credit_points))
+    if not found:
+        return None
+    risk, title, strikes, credit = min(found, key=lambda r: r[0])
+    return {"risk_inr": _money(risk), "strategy": title, "strikes": strikes, "expiry": expiry.isoformat(),
+            "credit_points": str(credit)}
+
+
+def news_veto(direction):
+    """(code, text) while a high-importance headline is fresh, else None. Headlines are not scored: this only waits."""
+    flags = direction.get("news_flags") or ()
+    if not flags:
+        return None
+    return "NEWS_FLAG", "a high-importance headline came out in the last half hour: %s (%s). Read it and wait; headlines " \
+        "are not scored" % (flags[0]["heading"], flags[0]["published"][11:16])
 
 
 class Advisor(object):
@@ -66,6 +150,7 @@ class Advisor(object):
                   "cheapest_setup_risk_inr": None, "worst_case_inr": None, "prices_valid_until": None, "note": NOTE,
                   "expected_range": None, "short_strikes_must_be_outside_range": bool(self.ctx.short_outside_range),
                   "chain": None, "direction": None, "scorecard": None, "trade": None, "data_time": None,
+                  "smallest_spread": None,
                   "entry_window": [cfg.entry_window_start_ist, min(cfg.entry_window_end_ist,
                                                                    self.ctx.selector_params.latest_entry_credit_ist)],
                   "direction_must_agree": bool(self.ctx.advice_direction_rule),
@@ -76,6 +161,13 @@ class Advisor(object):
         record.update(more)
         scorecard.decide(record["scorecard"], record.pop("selected", None), status, reasons)
         return record
+
+    def _floor(self, t):
+        try:
+            chain = self.provider.get_option_chain(as_of=t)
+        except NiftyError:
+            return None
+        return smallest_spread(chain, self.ctx, t)
 
     def _risk(self, candidate, ledger, t, week_before):
         ctx = self.ctx
@@ -99,7 +191,7 @@ class Advisor(object):
         common = {"market": sel.analysis.summary if sel.analysis is not None else None,
                   "cheapest_setup_risk_inr": _money(cheapest), "expected_range": sel.expected_range,
                   "chain": chain_analysis.summary(chain), "direction": direction_engine.summary(direction),
-                  "data_time": None if chain is None else chain["as_of"],
+                  "data_time": None if chain is None else chain["as_of"], "smallest_spread": self._floor(t),
                   "scorecard": scorecard.build(sel, direction, chain, ctx, events)}
         if sel.outcome != selector_engine.TRADE:
             self._pick, self._count = None, 0
@@ -114,7 +206,7 @@ class Advisor(object):
         self._count = self._count + 1 if kind == self._pick else 1
         self._pick = kind
         common.update(strategy=selector_engine.KIND_TITLES[kind], confidence=sel.confidence, selected=sel.selected)
-        veto = direction_veto(kind, direction) if ctx.advice_direction_rule else None
+        veto = (direction_veto(kind, direction) or news_veto(direction)) if ctx.advice_direction_rule else None
         if veto is not None:                                 # it can only turn a TRADE into NO TRADE
             return self._record(t, NO_TRADE, [_reason(*veto)], **common)
         decision = self._risk(candidate, ledger_mod.DayLedger(self.day, ctx.cfg.account_capital_inr), t, Decimal(0))
