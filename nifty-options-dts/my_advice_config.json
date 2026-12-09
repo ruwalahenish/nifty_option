@@ -1,7 +1,7 @@
 {
   "account_capital_inr": 100000,
-  "risk_per_trade_pct": 1.0,
-  "max_daily_loss_pct": 1.5,
+  "risk_per_trade_pct": 2.5,
+  "max_daily_loss_pct": 2.5,
   "max_weekly_loss_pct": 3.0,
   "max_lots": 1,
   "max_trades_per_day": 2,

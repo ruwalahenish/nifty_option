@@ -13,7 +13,7 @@ as a paper trade without asking you, and exits are automatic. Use `--entry-mode 
 |---|---|---|
 | Answers | would I trade this with my money? | what happens if the rules are followed often enough to learn from? |
 | Limits from | `my_advice_config.json` (`--advice-config`, `none` to hide) | `--config`, for example `my_real_config.json` |
-| Shipped risk per trade / daily / weekly | INR 1,000 / 1,500 / 3,000 | INR 2,500 / 5,000 / 7,500 |
+| Shipped risk per trade / daily / weekly | INR 2,500 / 2,500 / 3,000 (set 2026-12-09) | INR 2,500 / 5,000 / 7,500 |
 | Enters anything | never | simulated paper fills only |
 
 The advice is TRADE, WAIT or NO TRADE. When nothing fits, it says how much risk the cheapest qualifying structure needed;
