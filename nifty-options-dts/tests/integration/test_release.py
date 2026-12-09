@@ -142,6 +142,15 @@ class WebServerTests(NoNetworkTestCase):
         right = "Basic " + base64.b64encode(b"me:correct horse").decode()
         self.assertEqual(ask(self.handler, "/live", Host="my.host", Authorization=right)[0], 200)
 
+    def test_the_health_check_answers_without_a_password_and_shows_nothing(self):
+        os.environ["DASHBOARD_PASSWORD"] = "correct horse"
+        for method in ("GET", "HEAD"):
+            status, head, body = ask(self.handler, "/healthz", method, Host="my.host")
+            self.assertEqual(status, 200, method)
+            self.assertEqual(body, "ok" if method == "GET" else "", method)
+        self.assertEqual(ask(self.handler, "/live", Host="my.host")[0], 401)       # everything else still needs it
+        self.assertEqual(ask(self.handler, "/live", "HEAD", Host="my.host")[0], 405)
+
     def test_writes_are_refused(self):
         for method in ("POST", "PUT", "DELETE", "PATCH"):
             self.assertEqual(ask(self.handler, "/live", method, Host="localhost")[0], 405)

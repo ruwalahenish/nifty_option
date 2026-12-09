@@ -36,6 +36,15 @@ python -m nifty_live.serve --config my_real_config.json
 
 On a holiday the runner says so and stops; `serve` tries again each minute, which is harmless. Do not also run `live_run` by hand while this is running.
 
+## Keeping a free Render service awake
+
+A free Render web service goes to sleep after about 15 minutes without a request, and the runner stops with it. `GET /healthz` returns the text `ok`. It needs no password and shows nothing, so an outside pinger can call it. Point a free pinger at `https://<your-service>.onrender.com/healthz`:
+
+- **cron-job.org** (free): create a job for that URL, time zone Asia/Kolkata, every 10 minutes, Monday to Friday, 09:00 to 15:50.
+- **UptimeRobot** (free): an HTTP(S) monitor on that URL; its 5-minute interval runs around the clock, which is fine.
+
+Waking a sleeping service takes about a minute, and the runner then starts by itself. Files written on the free plan are lost when the service restarts or is redeployed, so the journals and recordings of a day are not kept for long there. A local computer keeps them.
+
 ## After the market
 
 ```powershell

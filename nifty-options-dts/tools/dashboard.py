@@ -263,7 +263,26 @@ def make_handler(folder, live_state=None):
     class Handler(BaseHTTPRequestHandler):
         server_version = "PaperDashboard"
 
+        def _health(self, head_only=False):
+            """A fixed "ok" with no data and no password, so a pinger can keep a sleeping host awake. Nothing else is
+            exempt from the password."""
+            body = b"ok"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            if not head_only:
+                self.wfile.write(body)
+
+        def do_HEAD(self):
+            if urlparse(self.path).path == "/healthz":
+                return self._health(head_only=True)
+            self._refuse()
+
         def do_GET(self):
+            if urlparse(self.path).path == "/healthz":
+                return self._health()
             if not os.environ.get("DASHBOARD_PASSWORD") and not _local_host(self.headers.get("Host")):
                 self.send_response(403)
                 self.send_header("Content-Length", "0")
