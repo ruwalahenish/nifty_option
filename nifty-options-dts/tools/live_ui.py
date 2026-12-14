@@ -668,9 +668,10 @@ CHOICES = (("Bull Put Spread", "a market rising or holding up"), ("Bear Call Spr
            ("Iron Condor", "a market staying in a range"))
 
 
-def _choice_rows(advice, current):
+def _choice_rows(advice, current, blocked=None):
     """One row per strategy the system may suggest, and No Trade: TAKE, WAIT or NO, with the reason. `current`: the
-    advice may be acted on now; otherwise nothing is marked TAKE or WAIT."""
+    advice may be acted on now; otherwise nothing is marked TAKE or WAIT. `blocked`: why a strategy that passed the check
+    cannot be taken any more; it replaces that row's reason, which would otherwise still say it qualifies."""
     cards = advice.get("scorecard") or []
     condor = next((c for c in cards if c.get("strategy") == "Iron Condor"), None)
     credit = next((c for c in cards if c is not condor), None)
@@ -685,7 +686,10 @@ def _choice_rows(advice, current):
         if name != "Iron Condor" and ("Bull Put" in title or "Bear Call" in title) and name.split()[0] not in title:
             why = "the market points the other way"
         verdict, tone = "NO", "mute"
-        if current and picked and picked.startswith(name.replace(" Spread", "")):
+        is_pick = bool(picked) and picked.startswith(name.replace(" Spread", ""))
+        if blocked and is_pick:
+            why = blocked
+        if current and is_pick:
             taken, waiting = advice.get("status") == "TRADE", advice.get("status") != "TRADE"
             verdict, tone = ("TAKE", "ok") if taken else ("WAIT", "warn")
             why = "it passes every rule at your limits" if verdict == "TAKE" else first
@@ -734,6 +738,17 @@ def _advice_card(advice, paper_limits, moment, book=None, session=None, next_che
     else:
         headline = "Take no trade right now."
     current = not (shut or old) and (usable or status == "WAITING_CONFIRMATION")
+    blocked = None
+    if status == "TRADE" and not current:
+        if shut:
+            blocked = "it passed the last check, but the market is %s" % ("closed" if session == "CLOSED" else "not open yet")
+        elif old:
+            blocked = "it passed the last check, but that is more than 10 minutes old"
+        elif expired:
+            title = "EXPIRED"
+            blocked = "it passed the check at %s, but those prices have expired" % _hhmmss(advice.get("decision_time"))
+        else:
+            blocked = "it passed the check, but the exact trade could not be worked out"
     out = ["<section id=advice><div class=sec-head><h2>Strategy suggestion: right now</h2><span class=sub>%s</span></div>"
            "<div class='card%s'><div class=hero-head><span class=fine style='text-transform:uppercase;letter-spacing:.06em'>"
            "Advice at your real limits</span>%s<span class=asof>checked at %s &middot; risk per trade INR %s</span></div>"
@@ -741,12 +756,15 @@ def _advice_card(advice, paper_limits, moment, book=None, session=None, next_che
                "next check at %s" % _hhmmss(next_check) if next_check and not shut else "checked every 5 minutes",
                " accent" if usable and not (shut or old) else "", badge(title, tone, big=True),
                _hhmmss(advice.get("decision_time")), esc(limits.get("risk_per_trade_inr")), esc(headline))]
-    out.append(_table(["Strategy", "Suits", "Now", "Why"], _choice_rows(advice, current)))
+    out.append(_table(["Strategy", "Suits", "Now", "Why"], _choice_rows(advice, current, blocked)))
     reasons = advice.get("reasons") or []
     if status == "TRADE" and not (shut or old):
         setup, rules, trade = advice.get("setup") or {}, advice.get("exit_rules") or {}, advice.get("trade")
         out.append("<p><b>%s</b> &middot; expiry %s &middot; %s lot (%s units)</p>" % (
             esc(name), esc(setup.get("expiry")), esc(setup.get("lots")), esc(setup.get("units"))))
+        if book:
+            out.append("<p class=fine>This is the card's spread, which the <b>advice book</b> follows. The <b>shadow book</b> "
+                       "further down picks its own, so its strikes can differ.</p>")
         if expired:
             out.append("<div class='alert warn'><span class=ic aria-hidden=true>!</span><div><b>These prices have "
                        "expired.</b> Do not act on them: wait for the next 5-minute check.</div></div>")
@@ -903,8 +921,10 @@ def live_fragment(state_path, journal_dir=None, now=None):
     body += "<p class=fine style='margin:10px 0 0'>%s</p>" % esc(st.get("note"))
 
     opens = st.get("open_positions") or []
-    body += "<section id=position><div class=sec-head><h2>Open paper position</h2></div>%s%s</section>" % (
-        _ticket_cards(st), "".join(_open_position_card(p) for p in opens) if opens else
+    heading = ("<h2>Shadow book: open paper position</h2><span class=sub>for learning; its strikes can differ from the "
+               "card at the top</span>" if advisory else "<h2>Open paper position</h2>")
+    body += "<section id=position><div class=sec-head>%s</div>%s%s</section>" % (
+        heading, _ticket_cards(st), "".join(_open_position_card(p) for p in opens) if opens else
         "<div class='card flat'><span class=mute>No open position. A trade appears here, with its live unrealised P&amp;L, as soon as one is entered.</span></div>")
     if ready:
         body += _readiness_section(ready, st.get("readiness_legend"))

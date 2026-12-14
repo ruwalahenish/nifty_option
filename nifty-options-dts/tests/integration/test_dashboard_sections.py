@@ -243,6 +243,25 @@ class SectionTests(SessionBase):
             self.assertNotIn("Limit price", section)
             self.assertNotIn("Take now", section)
 
+    def test_expired_prices_are_labelled_expired_and_the_reason_says_so(self):
+        section, _ = self.suggestion(later=90)
+        self.assertIn(">EXPIRED</span>", section.replace("</i>", ">"))
+        table = section.split("</table>")[0]
+        condor = next(r for r in re.findall(r"<tr>(.*?)</tr>", table, re.S) if "Iron Condor" in r)
+        self.assertIn("those prices have expired", condor)
+        self.assertNotIn("every required condition passes", condor)
+
+    def test_the_two_paper_books_are_told_apart(self):
+        _, html = self.html()
+        self.assertIn("Shadow book: open paper position", html)
+        card = html[html.index("<section id=advice>"):html.index("<section id=today>")]
+        self.assertIn("its strikes can differ", html)
+        self.assertIn("so its strikes can differ", card)
+
+    def test_fresh_prices_are_not_labelled_expired(self):
+        section, _ = self.suggestion()
+        self.assertNotIn("EXPIRED", section)
+
     def test_an_unconfirmed_pick_still_means_no_trade(self):
         def waiting(view):
             view["advice"].update(status="WAITING_CONFIRMATION", trade=None,
