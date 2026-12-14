@@ -86,3 +86,50 @@ class SummaryTests(NoNetworkTestCase):
                      "What do these words mean?"):
             self.assertIn(text, html)
         self.assertIn("None yet.", plain_ui.summary(state(), NOW))
+
+
+class WaitingTests(NoNetworkTestCase):
+    LIMITS = {"open_lots": 0, "trades_today": 1, "max_trades_per_day": 2, "max_daily_loss_inr": "2500",
+              "day_loss_used_inr": "315.29", "max_weekly_loss_inr": "3000", "week_loss_used_inr": "315.29",
+              "risk_per_trade_inr": "2500"}
+
+    def refused(self, code, limits=None, cards=(), **advice):
+        return plain_ui.waiting_for(state(
+            real_limits=dict(self.LIMITS, **(limits or {})),
+            advice=dict(advice, status="NO_TRADE", reasons=[{"code": code}], scorecard=list(cards))))
+
+    def test_the_limit_says_what_is_left_or_what_has_to_happen(self):
+        self.assertIn("₹2,185 or less", self.refused("ADVICE_BOOK_LIMIT"))
+        self.assertIn("open practice trade to close", self.refused("ADVICE_BOOK_LIMIT", {"open_lots": 1}))
+        self.assertIn("all 2 trades", self.refused("ADVICE_BOOK_LIMIT", {"trades_today": 2}))
+
+    def test_the_closest_setup_says_only_what_is_still_missing(self):
+        cards = [{"strategy": "Iron Condor",
+                  "decision_reasons": ["range-bound: market is trending", "price mid-range: price sits at 12%"]},
+                 {"strategy": "Bear Call Credit Spread",
+                  "decision_reasons": ["momentum not against the trend: momentum is weak_up"]}]
+        text = self.refused("NO_STRATEGY_QUALIFIES", cards=cards)
+        self.assertIn("stays below a level", text)
+        self.assertIn("stop moving against", text)
+        self.assertNotIn("narrow range", text)
+
+    def test_a_card_with_a_reason_it_cannot_explain_is_not_offered_as_close(self):
+        cards = [{"strategy": "Iron Condor", "decision_reasons": ["something new: x"]}]
+        self.assertEqual(self.refused("NO_STRATEGY_QUALIFIES", cards=cards), "")
+
+    def test_late_in_the_day_it_waits_for_tomorrow_whatever_stopped_it(self):
+        cards = [{"strategy": "Iron Condor", "decision_reasons": ["time window: after 13:30"]}]
+        self.assertIn("next trading day", self.refused("ADVICE_BOOK_LIMIT", cards=cards))
+
+    def test_the_line_is_shown_only_when_nothing_is_offered(self):
+        self.assertIn("Waiting for:", plain_ui.summary(state(), NOW))
+        self.assertNotIn("Waiting for:", plain_ui.summary(state(advice=suggestion()), NOW))
+
+    def test_an_unfinished_trade_is_not_shown_as_a_zero_result(self):
+        board = {"days": {"2026-12-14": [{"why": "Fresh news", "net_inr": None}]}}
+        html = plain_ui._skipped(board)
+        self.assertIn("&ndash;", html)
+        self.assertNotIn("₹0", html)
+
+    def test_no_results_yet_is_said_plainly(self):
+        self.assertIn("No results yet", plain_ui.summary(state(), NOW, "nowhere/trader/journal"))

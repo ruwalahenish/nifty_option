@@ -873,7 +873,7 @@ def live_fragment(state_path, journal_dir=None, now=None):
         body += "<div class=alert><span class=ic aria-hidden=true>!</span><div><b>KILL switch is on.</b> No new paper entry will be made.</div></div>"
     body += _technical_alerts(ready)
     if advisory:
-        body += plain_ui.summary(st, now)
+        body += plain_ui.summary(st, now, journal_dir)
     details_from = len(body)                            # everything below is for someone who wants the workings
     if st.get("advice"):
         moment = now

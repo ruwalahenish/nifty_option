@@ -273,7 +273,10 @@ Without `--dashboard`, run `python tools/dashboard.py` in a second terminal inst
 
 With the advisory profile and your limits file, the page starts in plain words: **what to do now** (do nothing, wait, the
 suggested trade, or the practice trade that is open), what the trade needs from NIFTY, today's practice trades from the
-advice book, and the meaning of the option words used. Everything else is folded under **Show advanced details**, which
+advice book, and the meaning of the option words used. Under "do nothing" or "wait" a **Waiting for** line says what would
+have to change, taken from the rule that stopped the last check. A **Skipped trades** table shows what the trades the
+advice refused would have done, grouped by the rule; it is worked out when the runner stops, or with
+`python -m tools.scoreboard`. Everything else is folded under **Show advanced details**, which
 holds seven sections in this order:
 
 | Section | Shows |

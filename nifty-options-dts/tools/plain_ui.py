@@ -4,6 +4,8 @@ It reads the same state as the rest of the page and shows only the advice card a
 logic. PAPER trading only. Not financial advice.
 """
 import datetime
+import json
+import os
 import re
 
 from tools.ui_kit import _dec, _hhmmss, _table, esc, fold
@@ -29,6 +31,23 @@ ENDINGS = {"STOP_LOSS": "loss limit reached", "PROFIT_TARGET": "profit target re
            "FORCED_FLAT_BY": "end-of-day closing time", "MANUAL_PAPER_EXIT": "closed by hand",
            "DATA_SAFETY": "price data was not reliable", "REGIME_INVALIDATION": "the market changed",
            "SETUP_INVALIDATED": "the reason for the trade was gone", "RUNNER_STOPPED": "the system was stopped"}
+BOARD_FILE = "scoreboard.json"            # written by tools/scoreboard.py in trader/history/
+NEEDS = {
+    "trend": "NIFTY to show a clear direction",
+    "momentum not against the trend": "the last few minutes to stop moving against the day's direction",
+    "premium worth selling": "option prices high enough to be worth selling",
+    "volatility not expanding": "the sudden jumps to calm down",
+    "volatility low or normal": "the sudden jumps to calm down",
+    "range-bound": "NIFTY to stay inside a narrow range",
+    "no directional momentum": "NIFTY to stop pushing up or down",
+    "price mid-range": "NIFTY to come back to the middle of today's range",
+    "tradable structure": "option prices that pay enough for the risk, within your limit",
+    "trading permitted now": "reliable market data",
+    "option chain usable": "reliable market data"}
+SHAPES = (("Bull Put", "a trade that gains if NIFTY stays above a level"),
+          ("Bear Call", "a trade that gains if NIFTY stays below a level"),
+          ("Iron Condor", "a trade that gains if NIFTY stays between two levels"),
+          ("Credit Spread", "a trade on one side of the price"))
 TONE_COLOURS = {"ok": "good", "warn": "warn", "bad": "bad", "mute": "mute"}
 WORDS = (("Call", "An option that gains value when NIFTY goes up."),
          ("Put", "An option that gains value when NIFTY goes down."),
@@ -198,17 +217,111 @@ def _today(st):
             + "<p>Total today: <b>%s</b> (practice money)</p>" % esc(_rupees(total, signed=True)))
 
 
-def summary(st, now):
+def _closest(advice):
+    """From the last check: the trade with the fewest conditions still missing, and what those are."""
+    options = []
+    for card in advice.get("scorecard") or []:
+        names = [str(text).split(":", 1)[0] for text in card.get("decision_reasons") or []]
+        shape = next((words for key, words in SHAPES if key in str(card.get("strategy"))), None)
+        needs = list(dict.fromkeys(NEEDS[n] for n in names if n in NEEDS))
+        if shape and needs and all(n in NEEDS for n in names):
+            options.append((len(needs), shape, needs))
+    if not options:
+        return ""
+    _, shape, needs = min(options, key=lambda o: o[0])
+    return "%s. Still needed: %s." % (shape, "; and ".join(needs))
+
+
+def waiting_for(st):
+    """What would have to change before a trade is suggested, from the rule that stopped the last check. Or ""."""
+    advice = st.get("advice") or {}
+    reasons = advice.get("reasons") or []
+    if not reasons or advice.get("status") == "TRADE":
+        return ""
+    code = reasons[0].get("code")
+    if any(str(text).startswith("time window:") for card in advice.get("scorecard") or []
+           for text in card.get("decision_reasons") or []):
+        return "the next trading day: no new trade is started this late."
+    limits = st.get("real_limits") or {}
+    if code == "ADVICE_BOOK_LIMIT":
+        if limits.get("open_lots"):
+            return "the open practice trade to close."
+        made, most = limits.get("trades_today"), limits.get("max_trades_per_day")
+        if made is not None and most is not None and made >= most:
+            return "the next trading day: all %s trades allowed today are used." % most
+        left = [_dec(limits.get(cap)) - _dec(limits.get(used)) for cap, used in (
+            ("max_daily_loss_inr", "day_loss_used_inr"), ("max_weekly_loss_inr", "week_loss_used_inr"))
+            if _dec(limits.get(cap)) is not None and _dec(limits.get(used)) is not None]
+        if left:
+            return "a trade that risks %s or less (what is left of your limit), or else the next trading day." % _rupees(
+                max(min(left), 0))
+        return "the next trading day."
+    if code == "AWAITING_CONFIRMATION":
+        nxt = (st.get("slots") or {}).get("next")
+        return "the %s check to choose the same trade again." % (_hhmmss(nxt)[:5] if nxt else "next")
+    if code == "NEEDS_MORE_RISK":
+        return "a cheaper trade: the cheapest one now risks %s and your limit is %s." % (
+            _rupees(advice.get("cheapest_setup_risk_inr")), _rupees(limits.get("risk_per_trade_inr")))
+    if code in ("AGAINST_DIRECTION", "PRICE_AGAINST_SPREAD"):
+        return "the market's direction to agree with the trade."
+    if code == "OPENING_RANGE_BROKEN":
+        return "NIFTY to stop breaking out of its morning range."
+    if code == "NEWS_FLAG":
+        return "half an hour to pass after the news."
+    if code in ("DIRECTION_UNAVAILABLE", "DATA_NOT_USABLE"):
+        return "reliable market data."
+    return _closest(advice)
+
+
+def load_board(history_dir):
+    """{"days": {date: rows}} of skipped trades; empty when there is no readable file."""
+    try:
+        with open(os.path.join(history_dir, BOARD_FILE), "r", encoding="utf-8") as fh:
+            doc = json.load(fh)
+    except (OSError, ValueError):
+        return {"days": {}}
+    return doc if isinstance(doc, dict) and isinstance(doc.get("days"), dict) else {"days": {}}
+
+
+def _skipped(board):
+    """The scoreboard: trades the system refused, grouped by the rule that refused them."""
+    head = "<h2 style='margin-top:22px'>Skipped trades: what would have happened?</h2>"
+    groups = {}
+    for rows in board["days"].values():
+        for row in rows:
+            g = groups.setdefault(row.get("why"), [0, 0, 0, 0])          # trades, won, lost, total net
+            g[0] += 1
+            net = _dec(row.get("net_inr"))
+            if net is not None:
+                g[1 if net > 0 else 2] += 1
+                g[3] += net
+    if not groups:
+        return head + "<p class=mute>No results yet. They are worked out after the market closes.</p>"
+    table = _table(["Why it was skipped", "Trades", "Would have won", "Would have lost", "Total after charges"],
+                   [[esc(why), str(g[0]), str(g[1]), str(g[2]), esc(_rupees(g[3], signed=True)) if g[1] + g[2] else "&ndash;"]
+                    for why, g in sorted(groups.items(), key=lambda item: -item[1][0])], num=(1, 2, 3, 4))
+    return (head + table + "<p class=fine>From %d day(s), pretend money, simple test. A plus total means that rule cost "
+            "you money; a minus total means it saved you money. A trade that has not finished has no result yet. Do not change "
+            "any rule before about 30 days.</p>"
+            % len(board["days"]))
+
+
+def summary(st, now, journal_dir=None):
     word, tone, sentence, extra = decide(st, now)
+    waiting = waiting_for(st) if word in ("DO NOTHING", "WAIT") else ""
+    if waiting:
+        extra += "<p style='font-size:16px;margin:12px 0 0'><b>Waiting for:</b> %s</p>" % esc(waiting)
+    board = None if not journal_dir else load_board(os.path.join(os.path.dirname(os.path.abspath(journal_dir)), "history"))
     colour = TONE_COLOURS[tone]
     return ("<section id=now style='max-width:720px;margin:18px auto'>"
             "<div class=card style='text-align:center;padding:24px 18px;border:3px solid var(--%s)'>"
             "<div class=fine style='text-transform:uppercase;letter-spacing:.08em'>What to do now</div>"
             "<div style='font-size:38px;font-weight:800;line-height:1.2;color:var(--%s)'>%s</div>"
             "<p style='font-size:18px;margin:8px 0 0'>%s</p>%s</div>"
-            "<div style='text-align:center'>%s</div>%s%s"
+            "<div style='text-align:center'>%s</div>%s%s%s"
             "<p class=fine>Practice only: no order is ever placed, and these rules have not been proven to make money.</p>"
             "</section>") % (
                 colour, colour, esc(word), esc(sentence), extra, _market(st), _today(st),
+                _skipped(board) if board is not None else "",
                 fold("words", "What do these words mean?", "<ul>%s</ul>" % "".join(
                     "<li><b>%s:</b> %s</li>" % (esc(term), esc(meaning)) for term, meaning in WORDS)))

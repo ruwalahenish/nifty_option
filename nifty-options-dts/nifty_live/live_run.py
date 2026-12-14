@@ -52,6 +52,7 @@ from nifty_live import upstox_reader as ur                                     #
 from tools import csv_to_scenario                                              # noqa: E402
 from tools import history as history_tool                                      # noqa: E402
 from tools import report as report_tool                                        # noqa: E402
+from tools import scoreboard as scoreboard_tool                                  # noqa: E402
 
 TRADER_DIR = os.path.join(PROJECT, "trader")
 LIVE_DIR = os.path.join(TRADER_DIR, "live")
@@ -404,6 +405,10 @@ def save_history(day, journal_dir, out_dir, ctx):
             print("\nreports: %s\n         %s" % (daily_path, weekly_path))
     except (NiftyError, OSError, ValueError, KeyError) as e:
         print("the day's history row could not be saved (%s). Run: python -m tools.history build" % e)
+    try:
+        scoreboard_tool.update(day, journal_dir, out_dir)
+    except (NiftyError, OSError, ValueError, KeyError, ArithmeticError) as e:
+        print("the skipped-trades scoreboard could not be updated (%s). Run: python -m tools.scoreboard" % e)
 
 
 def run_live(a):
