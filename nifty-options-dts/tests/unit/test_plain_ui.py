@@ -133,3 +133,11 @@ class WaitingTests(NoNetworkTestCase):
 
     def test_no_results_yet_is_said_plainly(self):
         self.assertIn("No results yet", plain_ui.summary(state(), NOW, "nowhere/trader/journal"))
+
+
+class PracticeNoteTests(NoNetworkTestCase):
+    def test_a_switched_off_daily_limit_is_warned_about(self):
+        for daily, warned in (("100000", True), ("2500", False)):
+            st = state(real_limits={"account_capital_inr": "100000", "max_daily_loss_inr": daily})
+            self.assertEqual("Practice mode" in plain_ui.summary(st, NOW), warned, daily)
+        self.assertNotIn("Practice mode", plain_ui.summary(state(), NOW))

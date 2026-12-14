@@ -306,6 +306,16 @@ def _skipped(board):
             % len(board["days"]))
 
 
+def _practice_note(st):
+    """A warning when the daily loss limit is as big as the whole account, which means it is switched off."""
+    limits = st.get("real_limits") or {}
+    daily, capital = _dec(limits.get("max_daily_loss_inr")), _dec(limits.get("account_capital_inr"))
+    if daily is None or capital is None or daily < capital:
+        return ""
+    return ("<p class=warn style='text-align:center'><b>Practice mode: there is no daily loss limit. Do not copy these "
+            "trades with real money.</b></p>")
+
+
 def summary(st, now, journal_dir=None):
     word, tone, sentence, extra = decide(st, now)
     waiting = waiting_for(st) if word in ("DO NOTHING", "WAIT") else ""
@@ -318,10 +328,10 @@ def summary(st, now, journal_dir=None):
             "<div class=fine style='text-transform:uppercase;letter-spacing:.08em'>What to do now</div>"
             "<div style='font-size:38px;font-weight:800;line-height:1.2;color:var(--%s)'>%s</div>"
             "<p style='font-size:18px;margin:8px 0 0'>%s</p>%s</div>"
-            "<div style='text-align:center'>%s</div>%s%s%s"
+            "%s<div style='text-align:center'>%s</div>%s%s%s"
             "<p class=fine>Practice only: no order is ever placed, and these rules have not been proven to make money.</p>"
             "</section>") % (
-                colour, colour, esc(word), esc(sentence), extra, _market(st), _today(st),
+                colour, colour, esc(word), esc(sentence), extra, _practice_note(st), _market(st), _today(st),
                 _skipped(board) if board is not None else "",
                 fold("words", "What do these words mean?", "<ul>%s</ul>" % "".join(
                     "<li><b>%s:</b> %s</li>" % (esc(term), esc(meaning)) for term, meaning in WORDS)))

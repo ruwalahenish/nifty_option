@@ -13,8 +13,17 @@ as a paper trade without asking you, and exits are automatic. Use `--entry-mode 
 |---|---|---|
 | Answers | would I trade this with my money? | what happens if the rules are followed often enough to learn from? |
 | Limits from | `my_advice_config.json` (`--advice-config`, `none` to hide) | `--config`, for example `my_real_config.json` |
-| Shipped risk per trade / daily / weekly | INR 2,500 / 2,500 / 3,000 (set 2026-12-09) | INR 2,500 / 5,000 / 7,500 |
+| Risk per trade / daily / weekly | INR 2,500 / no limit / no limit (practice mode) | INR 2,500 / no limit / no limit (practice mode) |
 | Enters anything | never | simulated paper fills only |
+
+**Practice mode (from 2026-12-14).** To measure how much these rules lose before choosing limits, both files have
+`max_daily_loss_pct` and `max_weekly_loss_pct` at 100 and `max_trades_per_day` at 20. The risk per trade and the one-lot
+limit are unchanged, and the page says it is in practice mode. **Put the limits back before any real money.** They were:
+
+| | `max_daily_loss_pct` | `max_weekly_loss_pct` | `max_trades_per_day` |
+|---|---|---|---|
+| `my_advice_config.json` | 2.5 | 3.0 | 2 |
+| `my_real_config.json` | 2.0 | 3.0 | 2 |
 
 The advice is TRADE, WAIT or NO TRADE. When nothing fits, it says how much risk the cheapest qualifying structure needed;
 the limit is never raised to make a trade fit. Prices are executable ones (sell at the bid, buy at the ask) and are marked
