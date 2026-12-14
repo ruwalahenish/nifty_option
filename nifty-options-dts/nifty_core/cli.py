@@ -23,7 +23,7 @@ from . import approval as approval_mod
 from . import config as config_mod
 from . import pipeline
 from .data.fixture_provider import FixtureProvider, load_scenario_file
-from .errors import DataValidationError, NiftyError
+from .errors import DataValidationError, JournalError, NiftyError
 from .guards import paper_only
 from .journal import journal as journal_mod
 from .journal import report as report_mod
@@ -51,11 +51,14 @@ PROJECT_TRADER_DIR = os.path.join(ROOT, "trader")
 
 REAL_BANNER = ("PAPER TRADING ONLY | recorded real market data, SIMULATED fills | Not financial advice. "
                "No real order is ever sent.")
+UNKNOWN_BANNER = "PAPER TRADING ONLY | SIMULATED fills | Not financial advice. No real order is ever sent."
 REAL_CAVEAT = ("Recorded real data with simulated fills. A single day or a small sample says nothing reliable about "
                "future results.")
 
 
 def _banner(args):
+    if getattr(args, "banner", None):
+        return args.banner
     return BANNER if getattr(args, "data_label", "FIXTURE_SYNTHETIC") == "FIXTURE_SYNTHETIC" else REAL_BANNER
 
 
@@ -260,8 +263,20 @@ def cmd_report(args, out):
     return 0 if rep["journal_ok"] and "error" not in rep else 1
 
 
+def _journal_banner(path):
+    """The banner for a journal, from what its records say. Recorded real data is never called synthetic."""
+    try:
+        sources = {r.get("data_source") for r in journal_mod.read_records(path)}
+    except JournalError:
+        return UNKNOWN_BANNER
+    if "real" in sources:
+        return REAL_BANNER
+    return BANNER if sources == {"fixture"} else UNKNOWN_BANNER
+
+
 def cmd_verify(args, out):
     res = journal_mod.verify(args.journal)
+    args.banner = _journal_banner(args.journal)
     text = "journal %s: %s (%d records)%s" % (args.journal, "OK" if res.ok else "BROKEN", res.records,
                                               "".join("\n  " + p for p in res.problems))
     _print(out, args, text, {"ok": res.ok, "records": res.records, "problems": res.problems})

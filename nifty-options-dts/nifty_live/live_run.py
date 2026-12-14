@@ -65,6 +65,8 @@ DEFAULT_POLL_SECONDS = 5             # one snapshot every 5 s; decisions are sti
 SPOT_LOG_POINTS = 120                # about 10 minutes of snapshots at the default poll
 KEEP_CHAINS = 3                      # the pipeline reads only the newest snapshot; a few are kept for safety
 LIVE_MIN_POLL_SECONDS = 5            # fastest live poll; the quote-staleness limit is 60 s, so 5-10 s is comfortable
+SLOW_RETRY_AFTER = 10                # failed snapshots in a row after which the runner asks less often
+SLOW_RETRY_SECONDS = 30
 CALENDAR_WARNING_DAYS = 45           # how far ahead the exchange calendar is checked for a missing year
 HEX16 = re.compile(r"^[0-9a-f]{16}$")
 ENTRY_MODE_TEXT = {
@@ -266,6 +268,15 @@ def feed_gate(verdict, fresh, now, exchange_time):
         if problem is not None:
             return candle_guard.Verdict(candle_guard.SKIP, problem)
     return verdict
+
+
+def after_failed_snapshot(error, failures, interval):
+    """(why the session must stop or None, seconds to wait before the next poll). Only a refused token ends the session:
+    a network or service fault can pass, and stopping would leave the rest of the day, and any open paper position,
+    unwatched."""
+    if error.status in (401, 403):
+        return "stopping: the token was refused", interval
+    return None, interval if failures < SLOW_RETRY_AFTER else max(interval, SLOW_RETRY_SECONDS)
 
 
 def ensure_candles_file(out_dir):
@@ -485,6 +496,7 @@ def run_live(a):
                     if line not in said:
                         print("%s WARNING: %s" % (t.strftime("%H:%M:%S"), line))
                 said = list(runner.warnings)
+            wait = interval
             try:
                 recorder.record_snapshot(token, out_dir, t, expiry, a.window, sink=remember, freshness=fresh,
                                          exchange_time=exchange_time)
@@ -493,8 +505,9 @@ def run_live(a):
                 failures += 1
                 runner.problem = "snapshot failed (%d in a row): %s" % (failures, e)
                 print("%s %s" % (t.strftime("%H:%M:%S"), runner.problem))
-                if e.status in (401, 403) or failures >= 10:
-                    print("stopping: the token was refused or the service keeps failing")
+                stop, wait = after_failed_snapshot(e, failures, interval)
+                if stop:
+                    print(stop)
                     break
             due = [s for s in runner.session.slots if s <= t]
             # re-read the candles at every poll while a slot is still pending, so a provisional last candle is replaced
@@ -528,7 +541,7 @@ def run_live(a):
                 runner.publish(t)
             if not recorder.in_session(recorder.now_ist()):
                 break
-            wake = time.monotonic() + interval
+            wake = time.monotonic() + wait
             while time.monotonic() < wake:                  # replies are applied within a second, not at the next poll
                 time.sleep(0.5)
                 runner.apply_replies(recorder.now_ist())

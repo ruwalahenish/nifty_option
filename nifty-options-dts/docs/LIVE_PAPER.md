@@ -395,6 +395,9 @@ the strategy rules, the per-trade and daily risk limits, 2 trades a day, one pos
   fill), and carries every earlier trade of the day into the risk ledger. So the 2-trades-a-day and daily-loss limits and the
   "this spread was already traded" check continue; restarting cannot reset them. The Live page lists such trades with their
   reason. Do not run two sessions at once on the same journal.
+- **A network or service fault does not end the session.** The runner keeps trying, every 30 s after 10 failures in a
+  row, and takes no new entry while the data is old. An open paper position cannot be marked or closed on fresh prices
+  until the data returns. A refused token (HTTP 401 or 403) still stops it.
 - Polling is REST every 30 s, not a websocket stream. Sparse or missing snapshots make quotes stale and the mark unavailable.
 - Real quotes can be wider and thinner than the fill model assumes; fills here are optimistic about size.
 

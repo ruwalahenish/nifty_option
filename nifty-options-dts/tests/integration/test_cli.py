@@ -1,4 +1,5 @@
 """Drive the command-line front-end the way a skill does."""
+import datetime
 import io
 import json
 import os
@@ -147,6 +148,14 @@ class RunDayTests(Base):
         self.assertEqual(code, 0)
         self.assertIn("data source: fixture", text)
         self.assertIn("Not financial advice", text)
+
+    def test_verify_never_calls_a_real_data_journal_synthetic(self):
+        path = self.journal()
+        J.Journal(path, "real", "live-test").append("RUN_START", datetime.datetime.fromisoformat("2026-12-14T09:15:00+05:30"), {})
+        code, text = self.run_cli("verify-journal", "--journal", path)
+        self.assertEqual(code, 0)
+        self.assertIn("recorded real market data", text)
+        self.assertNotIn("synthetic", text)
 
     def test_approval_flow_through_the_cli(self):
         path = self.journal()

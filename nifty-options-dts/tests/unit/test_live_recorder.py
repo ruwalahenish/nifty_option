@@ -1,10 +1,14 @@
 """The read-only recorder, tested with a fake transport: no network, no real token."""
 import csv
 import datetime as dt
+import http.client
+import io
 import json
 import os
 import tempfile
 import unittest
+import urllib.error
+from unittest import mock
 
 from nifty_live import recorder, upstox_reader as ur
 from tests._base import NoNetworkTestCase
@@ -71,6 +75,23 @@ class ReaderTests(NoNetworkTestCase):
         with self.assertRaises(ur.UpstoxReadError) as cm:
             ur.get_option_chain(TOKEN, transport=bad)
         self.assertNotIn(TOKEN, str(cm.exception))
+        self.assertEqual(cm.exception.status, 401)
+
+    def test_a_reply_cut_short_is_a_read_error_not_a_crash(self):
+        for broken in (http.client.IncompleteRead(b"{"), http.client.BadStatusLine("garbage")):
+            with mock.patch("urllib.request.urlopen", side_effect=broken):
+                with self.assertRaises(ur.UpstoxReadError) as cm:
+                    ur.get_option_chain(TOKEN, "2026-11-10")
+            self.assertIsNone(cm.exception.status)
+
+    def test_a_refusal_whose_body_is_cut_short_keeps_its_status(self):
+        class CutBody(io.BytesIO):
+            def read(self, *args):
+                raise http.client.IncompleteRead(b"")
+        refused = urllib.error.HTTPError("https://api.upstox.com/x", 401, "Unauthorized", {}, CutBody())
+        with mock.patch("urllib.request.urlopen", side_effect=refused):
+            with self.assertRaises(ur.UpstoxReadError) as cm:
+                ur.get_option_chain(TOKEN, "2026-11-10")
         self.assertEqual(cm.exception.status, 401)
 
     def test_missing_token_is_reported(self):

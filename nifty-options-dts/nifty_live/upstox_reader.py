@@ -7,6 +7,7 @@
   printed, logged or stored, and it is scrubbed from error messages.
 """
 import datetime as dt
+import http.client
 import json
 import os
 import urllib.error
@@ -41,8 +42,13 @@ def _urllib_transport(url, headers, timeout):
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return resp.status, resp.read()
     except urllib.error.HTTPError as e:
-        return e.code, e.read()
-    except (urllib.error.URLError, OSError) as e:
+        try:
+            body = e.read()
+        except (http.client.HTTPException, OSError):
+            body = b""                                # the status is what matters: a refused token must still be seen
+        return e.code, body
+    except (urllib.error.URLError, http.client.HTTPException, OSError) as e:
+        # HTTPException covers a reply cut short or garbled, which is not an OSError
         raise UpstoxReadError("network error: %s" % getattr(e, "reason", e))
 
 

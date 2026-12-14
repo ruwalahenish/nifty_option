@@ -1,12 +1,15 @@
 """The live PAPER session: tickets wait for a reply, an entry needs a fresh "yes", unrealised P&L shows at once.
 
 Driven offline on a fixture with a simulated clock: no network, no real token."""
+import contextlib
 import datetime
+import io
 import json
 import os
 import tempfile
 import unittest
 from decimal import Decimal as Dec
+from unittest import mock
 
 from nifty_core import pipeline as P
 from nifty_core.journal import journal as J
@@ -221,6 +224,94 @@ class FilesTests(NoNetworkTestCase):
         with self.assertRaises(SystemExit) as cm:
             live_run.run_live(args)
         self.assertIn("real_readonly", str(cm.exception))
+
+
+class _Clock(object):
+    """Stands in for the time module: sleeping only moves the clock."""
+
+    def __init__(self):
+        self.now = 0.0
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
+class _NoContext(object):
+    problem, premarket = None, None
+
+    def __init__(self, *args, **kwargs):
+        pass
+
+    def start(self):
+        pass
+
+    def poll(self, t):
+        return None
+
+    def section(self):
+        return {"vix": [], "future": [], "daily": [], "future_bars": []}
+
+    def write_future_bars(self, t):
+        pass
+
+    def refresh_news(self, t, force=False):
+        pass
+
+
+class OutageTests(NoNetworkTestCase):
+    """The real live loop, with the data service failing: a fake clock, no network, everything in a temporary folder."""
+
+    def setUp(self):
+        super(OutageTests, self).setUp()
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(lambda: __import__("shutil").rmtree(self.dir, ignore_errors=True))
+
+    def run_loop(self, status, polls):
+        clock, attempts = _Clock(), []
+        start = datetime.datetime(2026, 12, 14, 11, 0, tzinfo=live_run.recorder.IST)
+
+        def snapshot(*args, **kwargs):
+            attempts.append(clock.now)
+            if len(attempts) > polls:
+                raise KeyboardInterrupt
+            raise live_run.ur.UpstoxReadError("network error: no route", status)
+
+        def down(*args, **kwargs):
+            raise live_run.ur.UpstoxReadError("network error: no route")
+
+        args = live_run.build_parser().parse_args([
+            "--config", os.path.join(live_run.PROJECT, "my_real_config.json"), "--advice-config", "none",
+            "--out-dir", os.path.join(self.dir, "rec"), "--journal-dir", os.path.join(self.dir, "journal"),
+            "--state-file", os.path.join(self.dir, "state.json")])
+        out = io.StringIO()
+        with mock.patch.object(live_run, "time", clock), \
+                mock.patch.object(live_run.ur, "token_from_env", return_value="test-token"), \
+                mock.patch.object(live_run.recorder, "now_ist",
+                                  lambda: start + datetime.timedelta(seconds=clock.now)), \
+                mock.patch.object(live_run.recorder, "resolve_expiry", return_value="2026-12-22"), \
+                mock.patch.object(live_run.recorder, "record_snapshot", snapshot), \
+                mock.patch.object(live_run.recorder, "write_candles", down), \
+                mock.patch.object(live_run.context_recorder, "ContextRecorder", _NoContext), \
+                mock.patch.object(live_run.premarket, "ensure", return_value=None), \
+                mock.patch.object(live_run, "save_history"), contextlib.redirect_stdout(out):
+            live_run.run_live(args)
+        return attempts, out.getvalue()
+
+    def test_a_long_outage_does_not_end_the_session_and_retries_slow_down(self):
+        attempts, out = self.run_loop(None, 40)
+        self.assertEqual(len(attempts), 41)                 # it was still asking when the test stopped it
+        self.assertNotIn("stopping:", out)
+        gaps = [b - a for a, b in zip(attempts, attempts[1:])]
+        self.assertEqual(gaps[0], 5)
+        self.assertEqual(gaps[-1], live_run.SLOW_RETRY_SECONDS)
+
+    def test_a_refused_token_still_ends_the_session_at_once(self):
+        attempts, out = self.run_loop(401, 40)
+        self.assertEqual(len(attempts), 1)
+        self.assertIn("the token was refused", out)
 
 
 class ReplayRunnerTests(LiveBase):
