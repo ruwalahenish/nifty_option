@@ -18,12 +18,12 @@ import json
 import os
 import re
 
-from tools import charts, panels_ui
+from tools import charts, panels_ui, plain_ui
+from tools.plain_ui import STALE_AFTER_SECONDS, SUGGESTION_OLD_AFTER_SECONDS
 from tools.ui_kit import (_dec, _hhmmss, _money, _table, badge, bar, esc, fold, kpi, money, page, pill, segbar, stepper)
 
 MAX_STATE_BYTES = 8 * 1024 * 1024
 HEX16 = re.compile(r"^[0-9a-f]{16}$")
-STALE_AFTER_SECONDS = 120
 
 STATUS_TONE = {"TRADE EXECUTED": "ok", "READY TO EXECUTE": "ok", "READY FOR RISK VALIDATION": "info",
                "WAITING FOR CONFIRMATION": "warn", "WAITING FOR SIGNAL": "info", "NO VALID STRATEGY": "mute",
@@ -663,7 +663,6 @@ def _advice_book(book):
             + _table(["Strategy", "Entered", "Legs", "State", "Net INR"], rows, num=(4,)))
 
 
-SUGGESTION_OLD_AFTER_SECONDS = 600       # a check is made every 5 minutes; twice that means they have stopped
 CHOICES = (("Bull Put Spread", "a market rising or holding up"), ("Bear Call Spread", "a market falling or capped"),
            ("Iron Condor", "a market staying in a range"))
 
@@ -847,9 +846,8 @@ def live_fragment(state_path, journal_dir=None, now=None):
     links = [("direction", "Direction"), ("range", "Range"), ("chain", "Chain")]
     paper = [("position", "Position"), ("readiness", "Readiness"), ("strategies", "Strategies"), ("history", "Decisions"),
              ("market", "Activity")]
-    if advisory:                                        # the shadow book's own sections follow its one link
-        links = ([("advice", "Suggestion"), ("today", "Today")] + links + [("risk", "Risk"), ("pastdays", "History"),
-                                                                           ("shadow", "Shadow")])
+    if advisory:                                        # one plain summary; the technical sections are folded away
+        links = []
     else:
         links = ([("advice", "Advice")] + links[:1] + [("overview", "Overview")] + paper[:3] + links[1:] + paper[3:])
     present = {"advice": st.get("advice"), "direction": st.get("direction"), "range": st.get("expected_range"),
@@ -861,7 +859,7 @@ def live_fragment(state_path, journal_dir=None, now=None):
                   nav, "" if fresh else " off",
                   "replay clock" if mode != "LIVE" else (("updated %s s ago" % int(age) + (" &middot; polling every %s s" % poll if poll else "")) if age is not None else "updating"),
                   # beside a suggestion, the shadow book's status must not read as the suggestion
-                  (("<span>Shadow book:</span>" if advisory else "") + _status_badge(ready.get("status"))) if ready else "", chips,esc(st.get("label")), esc(st.get("day")), _hhmmss(st.get("updated_at"))))
+                  _status_badge(ready.get("status")) if ready and not advisory else "", chips,esc(st.get("label")), esc(st.get("day")), _hhmmss(st.get("updated_at"))))
     body = topbar
     if stale:
         body += ("<div class=alert><span class=ic aria-hidden=true>!</span><div><b>NOT UPDATING.</b> The live runner has not written for %s. "
@@ -874,6 +872,9 @@ def live_fragment(state_path, journal_dir=None, now=None):
     if st.get("kill_switch"):
         body += "<div class=alert><span class=ic aria-hidden=true>!</span><div><b>KILL switch is on.</b> No new paper entry will be made.</div></div>"
     body += _technical_alerts(ready)
+    if advisory:
+        body += plain_ui.summary(st, now)
+    details_from = len(body)                            # everything below is for someone who wants the workings
     if st.get("advice"):
         moment = now
         if mode != "LIVE":                                  # a replay runs on its own clock
@@ -946,6 +947,10 @@ def live_fragment(state_path, journal_dir=None, now=None):
              "Fills are simulated with adverse slippage and costs. Realised statistics on the journal pages stay hidden until 30 completed real "
              "paper trades; the figures here are a live view only. This page updates every second.</p>" % (
                  esc(lim.get("risk_per_trade_inr")), esc(lim.get("max_daily_loss_inr")), esc(lim.get("flat_by_ist")), esc(window[0]), esc(window[1])))
+    if advisory:
+        body = (body[:details_from] + "<details data-k=advanced><summary style='cursor:pointer;font-weight:700;"
+                "padding:14px 0;text-align:center'>Show advanced details (for experienced traders)</summary>"
+                + body[details_from:] + "</details>")
     return body
 
 

@@ -271,7 +271,10 @@ Without `--dashboard`, run `python tools/dashboard.py` in a second terminal inst
 
 ## What the Live page shows
 
-With the advisory profile and your limits file, the page starts with seven sections, in this order:
+With the advisory profile and your limits file, the page starts in plain words: **what to do now** (do nothing, wait, the
+suggested trade, or the practice trade that is open), what the trade needs from NIFTY, today's practice trades from the
+advice book, and the meaning of the option words used. Everything else is folded under **Show advanced details**, which
+holds seven sections in this order:
 
 | Section | Shows |
 |---|---|
